@@ -3,8 +3,11 @@
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows%207%2F10%2F11-lightgrey.svg)
 ![Language](https://img.shields.io/badge/Language-C-blue.svg)
+![Version](https://img.shields.io/badge/Version-1.0-green.svg)
 
 Мини-индикатор доступа в интернет в виде круглого полупрозрачного окошка поверх всех окон. Дополнительно умеет менять разрешение монитора на лету.
+
+**Версия: v1.0** (первая публичная; исполняемые файлы публикуются как [Releases](https://github.com/IgerOK/pingres/releases)).
 
 Реализован на C под Pelles C (Win32 GUI), без внешних зависимостей, с попиксельным антиалиасингом.
 
@@ -76,7 +79,7 @@
 
 5. **Build → Build**. На выходе — `pingres.exe` без внешних зависимостей
 
-Файл `pingres.c` сохранять в **UTF-8 with BOM**.
+Файл `pingres.c` сохранять в **UTF-8 with BOM**, а проект IDE `pingres.ppj` — в **UTF-16LE with BOM** (так его читает и пишет сама Pelles C; не пересохраняйте его в UTF-8, иначе IDE может не распознать проект).
 
 Окно появляется в левом верхнем углу (50, 50), размер 50 пикселей, прозрачность 50%.
 
@@ -182,3 +185,7 @@ pingres/
 ## Лицензия
 
 MIT
+
+## Автор
+
+IgerOK — [github.com/IgerOK/pingres](https://github.com/IgerOK/pingres)

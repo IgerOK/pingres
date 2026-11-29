@@ -507,10 +507,14 @@ void CaptureNativeMode(void) {
 // L"...", что не зависит от execution-кодировки компилятора (узкие литералы в
 // этом UNICODE-проекте кодят кириллицу в '?' — отсюда битая шапка).
 static void WriteUtf8Line(FILE* f, const wchar_t* s) {
-    int need = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    int n = (int)wcslen(s);
+    // cch = длина БЕЗ завершающего NUL: иначе WideCharToMultiByte кодирует
+    // и сам NUL (байт 0x00) и fwrite положит его в файл - лишний символ
+    // перед строкой маркера. Кириллица из wide-литерала (см. комментарий выше).
+    int need = WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL);
     if (need <= 0) return;
     static char buf[2048];
-    int w = WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, need, NULL, NULL);
+    int w = WideCharToMultiByte(CP_UTF8, 0, s, n, buf, need, NULL, NULL);
     if (w > 0) fwrite(buf, 1, w, f);
 }
 
