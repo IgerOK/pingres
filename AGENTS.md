@@ -1,5 +1,10 @@
 # AGENTS.md — pingres
 
+> **Память проекта (протокол ai-start).** В начале каждой сессии прочитай
+> `.project-memory/AGENTS.md` и следуй ему: там версия протокола, порядок
+> чтения памяти, правила чекпойнтов и закрытия сессии. Язык памяти —
+> русский, файлы UTF-8 без BOM, LF. Проектные инструкции — ниже.
+
 ## Стек и окружение
 - C, Win32 GUI (Pelles C 14.50; совместимо MinGW/MSVC). Файл `pingres.c` — UTF-8 with BOM, `UNICODE _UNICODE`. Проект `pingres.ppj` — **UTF-16LE с BOM** (специфика IDE Pelles C; на GitHub рендерится по BOM, править только с сохранением этой кодировки).
 - Заголовки: windows.h, wininet.h, commctrl.h, netioapi.h. Око — layered (UpdateLayeredWindow, premultiplied ARGB), Per-Monitor V2 DPI.
