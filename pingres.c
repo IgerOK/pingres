@@ -40,6 +40,14 @@ Defines:   UNICODE _UNICODE
 #include <netioapi.h> 
 #include <math.h>
 
+// AF_INET/AF_INET6 могут быть не видны без winsock-заголовков
+#ifndef AF_INET
+#define AF_INET 2
+#endif
+#ifndef AF_INET6
+#define AF_INET6 23
+#endif
+
 // Константы окон и идентификаторы таймеров
 #define WINDOW_CLASS_NAME L"pingres_Class"
 #define POPUP_CLASS_NAME L"pingres_Popup_Class"
@@ -103,6 +111,8 @@ void LoadSettings(void);
 void SaveSettings(void);
 void ClampPositionToMonitor(int* x, int* y, int size);
 void GetTotalNetworkBytes(ULONGLONG* inBytes, ULONGLONG* outBytes);
+void ResolveSplitApi(void);
+void SampleTrafficSplit(void);
 DWORD WINAPI NetworkCheckThread(LPVOID lpParam);
 void UpdateMainLayeredWindow(void);
 void UpdatePopupLayeredWindow(void);
@@ -139,6 +149,355 @@ void GetTotalNetworkBytes(ULONGLONG* inBytes, ULONGLONG* outBytes) {
             HeapFree(GetProcessHeap(), 0, pIfTable);
         }
     }
+}
+
+// ============================================================
+//  РАЗДЕЛЕНИЕ ТРАФИКА: ИНТЕРНЕТ (NET) / ЛОКАЛЬНАЯ СЕТЬ (LAN)
+// ============================================================
+// Windows считает байты только суммарно на адаптер, поэтому на машине, где
+// интернет и LAN ходят через ОДИН адаптер, счётчики интерфейса не разделить.
+// Здесь — user-mode сплит по активным TCP-соединениям:
+//   - GetExtendedTcpTable (IPv4 + IPv6) даёт список ESTABLISHED-соединений;
+//   - удалённый адрес классифицируем по таблице маршрутов: маршрут по
+//     умолчанию (0.0.0.0/0) => NET, более конкретный (локальный) префикс => LAN;
+//   - реальные байты соединения читаем из GetPerTcpConnectionEStats
+//     (TcpConnectionEstatsData) и раз в секунду копим дельты по группам.
+// Ограничение: учитывается только TCP (UDP/QUIC в сплит не входят).
+// Общий трафик (все адаптеры, все протоколы) по-прежнему берётся из GetIfTable.
+// ============================================================
+
+#define SPLIT_TRACK_MAX   2048
+#define SPLIT_KEY_LEN     40
+#define PR_TCP_TABLE_OWNER_PID_ALL 5   // TCP_TABLE_OWNER_PID_ALL
+#define PR_TCP_STATE_ESTABLISHED   5   // MIB_TCP_STATE_ESTABLISHED
+
+typedef struct {
+    unsigned char key[SPLIT_KEY_LEN];
+    ULONGLONG lastIn;
+    ULONGLONG lastOut;
+    int  kind;       // 1 = LAN, 2 = NET
+    int  fresh;      // 1 = соединение видели в текущем такте
+} SplitTrack;
+
+typedef struct {
+    unsigned int dest;
+    unsigned int mask;
+} SplitRoute4;
+
+// Свои копии структур строк TCP-таблиц: не зависим от имён полей в SDK.
+typedef struct {
+    DWORD dwState;
+    DWORD dwLocalAddr;
+    DWORD dwLocalPort;
+    DWORD dwRemoteAddr;
+    DWORD dwRemotePort;
+    DWORD dwOwningPid;
+} SplitTcpRowPid;
+
+typedef struct {
+    DWORD dwNumEntries;
+    SplitTcpRowPid table[1];
+} SplitTcpTablePid;
+
+typedef struct {
+    DWORD dwState;
+    DWORD dwLocalAddr;
+    DWORD dwLocalPort;
+    DWORD dwRemoteAddr;
+    DWORD dwRemotePort;
+} SplitTcpRow;
+
+typedef struct {
+    unsigned char ucLocalAddr[16];
+    DWORD dwLocalScopeId;
+    DWORD dwLocalPort;
+    unsigned char ucRemoteAddr[16];
+    DWORD dwRemoteScopeId;
+    DWORD dwRemotePort;
+    DWORD dwState;
+    DWORD dwOwningPid;
+} SplitTcp6RowPid;
+
+typedef struct {
+    DWORD dwNumEntries;
+    SplitTcp6RowPid table[1];
+} SplitTcp6TablePid;
+
+typedef struct {
+    DWORD dwState;
+    unsigned char ucLocalAddr[16];
+    DWORD dwLocalScopeId;
+    DWORD dwLocalPort;
+    unsigned char ucRemoteAddr[16];
+    DWORD dwRemoteScopeId;
+    DWORD dwRemotePort;
+} SplitTcp6Row;
+
+// Начало TCP_ESTATS_DATA_ROD_v0 (полный размер ~96 байт). Ровно как в
+// tcpestats.h: DataBytesOut, DataSegsOut, DataBytesIn, DataSegsIn, ...
+typedef struct {
+    ULONGLONG DataBytesOut;
+    ULONGLONG DataSegsOut;
+    ULONGLONG DataBytesIn;
+    ULONGLONG DataSegsIn;
+} SplitEstatsHead;
+
+static SplitTrack g_track[SPLIT_TRACK_MAX];
+static int g_trackCount = 0;
+
+static SplitRoute4 g_route4[256];
+static int g_nRoute4 = 0;
+static DWORD g_routeStamp = 0;
+
+static BOOL g_splitEnabled = FALSE;   // EStats доступны
+static BOOL g_splitWarmup = TRUE;     // первый такт — только база соединений
+static BOOL g_splitLanDet = FALSE;    // замечен LAN-классифицированный TCP-трафик
+
+// Накоплено с запуска (байты) и мгновенная скорость (KB/s) по группам
+ULONGLONG g_splitNetIn = 0, g_splitNetOut = 0;
+ULONGLONG g_splitLanIn = 0, g_splitLanOut = 0;
+double g_splitNetInKb = 0.0, g_splitNetOutKb = 0.0;
+double g_splitLanInKb = 0.0, g_splitLanOutKb = 0.0;
+
+// байты, пришедшиеся на последний такт (~1 c)
+static ULONGLONG g_ivNetIn = 0, g_ivNetOut = 0, g_ivLanIn = 0, g_ivLanOut = 0;
+
+// GetPerTcpConnectionEStats / GetPerTcp6ConnectionEStats — через GetProcAddress.
+// Сигнатура с полями версий (RwVersion/RosVersion/RodVersion) — как в iphlpapi.h.
+typedef ULONG (WINAPI *PFN_GET_ESTATS)(void* row, int statsType,
+                                      unsigned char* rw, ULONG rwVersion, ULONG rwSize,
+                                      unsigned char* ros, ULONG rosVersion, ULONG rosSize,
+                                      unsigned char* rod, ULONG rodVersion, ULONG rodSize);
+typedef ULONG (WINAPI *PFN_SET_ESTATS)(void* row, int statsType,
+                                      unsigned char* rw, ULONG rwVersion,
+                                      ULONG rwSize, ULONG offset);
+static PFN_GET_ESTATS g_pEst4 = NULL;
+static PFN_GET_ESTATS g_pEst6 = NULL;
+static PFN_SET_ESTATS g_sEst4 = NULL;
+static PFN_SET_ESTATS g_sEst6 = NULL;
+
+// Разрешить функции EStats (Vista+). Нет — сплит выключен, поведение старое.
+void ResolveSplitApi(void) {
+    HMODULE hIpHlp = GetModuleHandleW(L"iphlpapi.dll");
+    if (!hIpHlp) return;
+    g_pEst4 = (PFN_GET_ESTATS)GetProcAddress(hIpHlp, "GetPerTcpConnectionEStats");
+    g_pEst6 = (PFN_GET_ESTATS)GetProcAddress(hIpHlp, "GetPerTcp6ConnectionEStats");
+    g_sEst4 = (PFN_SET_ESTATS)GetProcAddress(hIpHlp, "SetPerTcpConnectionEStats");
+    g_sEst6 = (PFN_SET_ESTATS)GetProcAddress(hIpHlp, "SetPerTcp6ConnectionEStats");
+    g_splitEnabled = (g_pEst4 && g_pEst6 && g_sEst4 && g_sEst6) ? TRUE : FALSE;
+}
+
+// Обновление кэша IPv4-маршрутов (не чаще раза в 2 с).
+static void RefreshRoutes4(void) {
+    DWORD now = GetTickCount();
+    if (g_routeStamp && (now - g_routeStamp) < 2000) return;
+    g_routeStamp = now;
+    g_nRoute4 = 0;
+    ULONG sz = 0;
+    if (GetIpForwardTable(NULL, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER || sz == 0) return;
+    MIB_IPFORWARDTABLE* t = (MIB_IPFORWARDTABLE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz);
+    if (!t) return;
+    if (GetIpForwardTable(t, &sz, FALSE) == NO_ERROR) {
+        for (ULONG i = 0; i < t->dwNumEntries && g_nRoute4 < 256; i++) {
+            g_route4[g_nRoute4].dest = t->table[i].dwForwardDest;
+            g_route4[g_nRoute4].mask = t->table[i].dwForwardMask;
+            g_nRoute4++;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, t);
+}
+
+// Классификация удалённого адреса: 0 = не учитывать, 1 = LAN, 2 = NET.
+// IPv4: самый длинный подходящий префикс в таблице маршрутов; если это
+// маршрут по умолчанию (длина 0) — интернет, иначе локальная сеть.
+static int Classify4(unsigned int addr) {
+    if (addr == 0) return 0;                                 // 0.0.0.0
+    if ((addr & 0xFF000000u) == 0x7F000000u) return 0;       // 127/8 loopback
+    if ((addr & 0xF0000000u) == 0xE0000000u) return 1;       // 224/4 multicast
+    int bestLen = -1, bestKind = 2;
+    for (int i = 0; i < g_nRoute4; i++) {
+        unsigned int mask = g_route4[i].mask;
+        if ((addr & mask) != (g_route4[i].dest & mask)) continue;
+        unsigned int m = mask;
+        int len = 0;
+        while (m) { len++; m &= (m - 1); }
+        if (len > bestLen) {
+            bestLen = len;
+            bestKind = (len == 0) ? 2 : 1;
+        }
+    }
+    return bestKind;   // маршрута нет — считаем интернетом
+}
+
+// IPv6: по областям действия (глобальный = интернет; ULA/link-local/multicast = LAN)
+static int Classify6(const unsigned char* a) {
+    if (a[0] == 0 && a[15] == 1) {
+        int allz = 1, i;
+        for (i = 1; i < 15; i++) if (a[i]) { allz = 0; break; }
+        if (allz) return 0;                                  // ::1 loopback
+    }
+    if (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) return 1;     // fe80::/10 link-local
+    if ((a[0] & 0xFE) == 0xFC) return 1;                     // fc00::/7 ULA
+    if (a[0] == 0xFF) return 1;                              // multicast
+    return 2;                                                // глобальный — интернет
+}
+
+static void AccumGroup(int kind, ULONGLONG din, ULONGLONG dout) {
+    if (kind == 1) { g_ivLanIn += din; g_ivLanOut += dout; }
+    else           { g_ivNetIn += din; g_ivNetOut += dout; }
+}
+
+// Учёт соединения: найти в трекере и добавить дельту (или запомнить новое).
+static void TrackConnection(const unsigned char* key, int kind,
+                            ULONGLONG in, ULONGLONG out) {
+    int i;
+    for (i = 0; i < g_trackCount; i++) {
+        if (g_track[i].kind == kind &&
+            memcmp(g_track[i].key, key, SPLIT_KEY_LEN) == 0)
+            break;
+    }
+    if (i < g_trackCount) {
+        if (!g_splitWarmup) {
+            ULONGLONG din  = (in  >= g_track[i].lastIn)  ? in  - g_track[i].lastIn  : 0;
+            ULONGLONG dout = (out >= g_track[i].lastOut) ? out - g_track[i].lastOut : 0;
+            AccumGroup(kind, din, dout);
+        }
+        g_track[i].lastIn  = in;
+        g_track[i].lastOut = out;
+        g_track[i].fresh   = 1;
+    } else if (g_trackCount < SPLIT_TRACK_MAX) {
+        if (!g_splitWarmup)
+            AccumGroup(kind, in, out);   // новое соединение: весь его объём
+        memcpy(g_track[g_trackCount].key, key, SPLIT_KEY_LEN);
+        g_track[g_trackCount].kind = kind;
+        g_track[g_trackCount].lastIn  = in;
+        g_track[g_trackCount].lastOut = out;
+        g_track[g_trackCount].fresh   = 1;
+        g_trackCount++;
+    }
+    if (kind == 1) g_splitLanDet = TRUE;   // LAN-направление видно сразу
+}
+
+static void SampleSplit4(void) {
+    DWORD sz = 0;
+    if (GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET, PR_TCP_TABLE_OWNER_PID_ALL, 0) != ERROR_INSUFFICIENT_BUFFER || sz == 0)
+        return;
+    SplitTcpTablePid* tab = (SplitTcpTablePid*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz);
+    if (!tab) return;
+    if (GetExtendedTcpTable(tab, &sz, FALSE, AF_INET, PR_TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+        DWORD i;
+        for (i = 0; i < tab->dwNumEntries; i++) {
+            SplitTcpRowPid* r = &tab->table[i];
+            int kind;
+            unsigned char rod[256];
+            unsigned char enable;
+            SplitTcpRow row;
+            unsigned char key[SPLIT_KEY_LEN];
+            SplitEstatsHead* head;
+            if (r->dwState != PR_TCP_STATE_ESTABLISHED) continue;
+            kind = Classify4((unsigned int)r->dwRemoteAddr);
+            if (kind == 0) continue;
+            ZeroMemory(rod, sizeof(rod));
+            row.dwState = r->dwState;
+            row.dwLocalAddr = r->dwLocalAddr;
+            row.dwLocalPort = r->dwLocalPort;
+            row.dwRemoteAddr = r->dwRemoteAddr;
+            row.dwRemotePort = r->dwRemotePort;
+            enable = 1;
+            if (g_sEst4(&row, 1 /* TcpConnectionEstatsData */, &enable, 0, sizeof(enable), 0) != NO_ERROR)
+                continue;
+            if (g_pEst4(&row, 1 /* TcpConnectionEstatsData */, NULL, 0, 0, NULL, 0, 0,
+                        rod, 0, (ULONG)sizeof(rod)) != NO_ERROR)
+                continue;
+            ZeroMemory(key, sizeof(key));
+            memcpy(key + 0,  &r->dwLocalAddr, 4);
+            memcpy(key + 4,  &r->dwLocalPort, 4);
+            memcpy(key + 8,  &r->dwRemoteAddr, 4);
+            memcpy(key + 12, &r->dwRemotePort, 4);
+            head = (SplitEstatsHead*)rod;
+            TrackConnection(key, kind, head->DataBytesIn, head->DataBytesOut);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, tab);
+}
+
+static void SampleSplit6(void) {
+    DWORD sz = 0;
+    if (GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET6, PR_TCP_TABLE_OWNER_PID_ALL, 0) != ERROR_INSUFFICIENT_BUFFER || sz == 0)
+        return;
+    SplitTcp6TablePid* tab = (SplitTcp6TablePid*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz);
+    if (!tab) return;
+    if (GetExtendedTcpTable(tab, &sz, FALSE, AF_INET6, PR_TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+        DWORD i;
+        for (i = 0; i < tab->dwNumEntries; i++) {
+            SplitTcp6RowPid* r = &tab->table[i];
+            int kind;
+            unsigned char rod[256];
+            unsigned char enable;
+            SplitTcp6Row row;
+            unsigned char key[SPLIT_KEY_LEN];
+            SplitEstatsHead* head;
+            if (r->dwState != PR_TCP_STATE_ESTABLISHED) continue;
+            kind = Classify6(r->ucRemoteAddr);
+            if (kind == 0) continue;
+            ZeroMemory(rod, sizeof(rod));
+            ZeroMemory(&row, sizeof(row));
+            memcpy(row.ucLocalAddr, r->ucLocalAddr, 16);
+            row.dwLocalScopeId = r->dwLocalScopeId;
+            row.dwLocalPort = r->dwLocalPort;
+            memcpy(row.ucRemoteAddr, r->ucRemoteAddr, 16);
+            row.dwRemoteScopeId = r->dwRemoteScopeId;
+            row.dwRemotePort = r->dwRemotePort;
+            row.dwState = r->dwState;
+            enable = 1;
+            if (g_sEst6(&row, 1, &enable, 0, sizeof(enable), 0) != NO_ERROR)
+                continue;
+            if (g_pEst6(&row, 1, NULL, 0, 0, NULL, 0, 0, rod, 0, (ULONG)sizeof(rod)) != NO_ERROR)
+                continue;
+            ZeroMemory(key, sizeof(key));
+            memcpy(key + 0,  r->ucLocalAddr, 16);
+            memcpy(key + 16, &r->dwLocalPort, 4);
+            memcpy(key + 20, r->ucRemoteAddr, 16);
+            memcpy(key + 36, &r->dwRemotePort, 4);
+            head = (SplitEstatsHead*)rod;
+            TrackConnection(key, kind, head->DataBytesIn, head->DataBytesOut);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, tab);
+}
+
+// Один такт сплита (вызывается раз в секунду из ID_TIMER_SPEED_TRACK).
+void SampleTrafficSplit(void) {
+    int i, w;
+    if (!g_splitEnabled) return;
+
+    for (i = 0; i < g_trackCount; i++) g_track[i].fresh = 0;
+    g_ivNetIn = 0; g_ivNetOut = 0; g_ivLanIn = 0; g_ivLanOut = 0;
+
+    RefreshRoutes4();
+    SampleSplit4();
+    SampleSplit6();
+
+    // оставить в трекере только живые соединения
+    w = 0;
+    for (i = 0; i < g_trackCount; i++) {
+        if (g_track[i].fresh) {
+            if (w != i) g_track[w] = g_track[i];
+            w++;
+        }
+    }
+    g_trackCount = w;
+
+    g_splitNetIn  += g_ivNetIn;
+    g_splitNetOut += g_ivNetOut;
+    g_splitLanIn  += g_ivLanIn;
+    g_splitLanOut += g_ivLanOut;
+    g_splitNetInKb  = (double)g_ivNetIn  / 1024.0;
+    g_splitNetOutKb = (double)g_ivNetOut / 1024.0;
+    g_splitLanInKb  = (double)g_ivLanIn  / 1024.0;
+    g_splitLanOutKb = (double)g_ivLanOut / 1024.0;
+
+    g_splitWarmup = FALSE;
 }
 
 // Однократная миграция настроек из старого ключа "Software\PingWWW" в новый
@@ -847,7 +1206,6 @@ void UpdatePopupLayeredWindow(void) {
     const int PADY96 = 12;    // отступ сверху/снизу
     const int LINE96 = 21;    // межстрочный шаг
     const int MINW96 = 260;   // минимальная ширина окна
-    const int BASE96 = 171;   // 12 + 3*21(инфо) + 21(пустая) + 21(пустая) + 21(HELP) + 21(Main) + 12; блок маркеров = mLines*21 сверху
 
     // Блок маркеров из pingres.txt: до 10 строк, по 1 маркеру на строку (белый шрифт).
     // active[i] — активное разрешение (жёлтым справа), если у маркера несколько
@@ -861,7 +1219,11 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    int h     = MulDiv(BASE96 + mLines * LINE96, dpi, 96);
+    // При активном сплите NET/LAN инфо-строк 4 (добавлена LAN), иначе 3.
+    BOOL showSplit = (g_splitEnabled && g_splitLanDet) ? TRUE : FALSE;
+    int infoLines = showSplit ? 4 : 3;
+    int h     = MulDiv(PADY96 * 2 + (infoLines + 4) * LINE96 + mLines * LINE96, dpi, 96);
+    int blockTop = padY + (infoLines + 1) * lineH;   // инфо-строки + пустая
 
     // --- Измеряем реальную ширину самой длинной строки ---
     HDC hdcMeasure = GetDC(NULL);
@@ -870,6 +1232,12 @@ void UpdatePopupLayeredWindow(void) {
     SIZE szTraffic = {0};
     GetTextExtentPoint32W(hdcMeasure, L"Traffic (In/Out/Total): 000.0 / 000.0 / 000.0 MB", 50, &szTraffic);
     int textW = szTraffic.cx;
+    if (showSplit) {
+        SIZE szSplit = {0};
+        const wchar_t* probe = L"NET In/Out: 0000.0 / 0000.0 MB  (0000.0 KB/s / 0000.0 KB/s)";
+        GetTextExtentPoint32W(hdcMeasure, probe, (int)wcslen(probe), &szSplit);
+        if (szSplit.cx > textW) textW = szSplit.cx;
+    }
     // две фиксированные строки внизу
     SIZE szHelp;
     GetTextExtentPoint32W(hdcMeasure, L"LMB+[H] - HELP", 14, &szHelp);
@@ -926,6 +1294,7 @@ void UpdatePopupLayeredWindow(void) {
     wchar_t lineUptime[64];
     wchar_t lineTraffic[96];
     wchar_t lineSpeed[64];
+    wchar_t lineNet[128], lineLan[128];
     wchar_t spdIn[24], spdOut[24];
     const wchar_t* lineHelp = L"LMB+[H] - HELP";
     const wchar_t* lineMain = L"Alt+Esc - main resolution";
@@ -946,6 +1315,19 @@ void UpdatePopupLayeredWindow(void) {
     FormatSpeedValue(spdOut, 24, g_currentSpeedOutKb);
     swprintf(lineSpeed, 64, L"Speed In/Out: %ls / %ls", spdIn, spdOut);
 
+    lineNet[0] = 0; lineLan[0] = 0;
+    if (showSplit) {
+        wchar_t spdNI[24], spdNO[24], spdLI[24], spdLO[24];
+        FormatSpeedValue(spdNI, 24, g_splitNetInKb);
+        FormatSpeedValue(spdNO, 24, g_splitNetOutKb);
+        FormatSpeedValue(spdLI, 24, g_splitLanInKb);
+        FormatSpeedValue(spdLO, 24, g_splitLanOutKb);
+        swprintf(lineNet, 128, L"NET In/Out: %.1f / %.1f MB  (%ls / %ls)",
+                 (double)g_splitNetIn / 1048576.0, (double)g_splitNetOut / 1048576.0, spdNI, spdNO);
+        swprintf(lineLan, 128, L"LAN In/Out: %.1f / %.1f MB  (%ls / %ls)",
+                 (double)g_splitLanIn / 1048576.0, (double)g_splitLanOut / 1048576.0, spdLI, spdLO);
+    }
+
     SetBkMode(hdcMem, TRANSPARENT);
     SelectObject(hdcMem, g_hFontNormal);
 
@@ -956,11 +1338,15 @@ void UpdatePopupLayeredWindow(void) {
     SetTextColor(hdcMem, RGB(255, 255, 0));
     int top = padY;
     rcText.top = top; DrawTextW(hdcMem, lineUptime,  -1, &rcText, DT_NOCLIP); top += lineH;
-    rcText.top = top; DrawTextW(hdcMem, lineTraffic, -1, &rcText, DT_NOCLIP); top += lineH;
-    rcText.top = top; DrawTextW(hdcMem, lineSpeed,   -1, &rcText, DT_NOCLIP);
+    if (showSplit) {
+        rcText.top = top; DrawTextW(hdcMem, lineNet, -1, &rcText, DT_NOCLIP); top += lineH;
+        rcText.top = top; DrawTextW(hdcMem, lineLan, -1, &rcText, DT_NOCLIP);
+    } else {
+        rcText.top = top; DrawTextW(hdcMem, lineTraffic, -1, &rcText, DT_NOCLIP); top += lineH;
+        rcText.top = top; DrawTextW(hdcMem, lineSpeed,   -1, &rcText, DT_NOCLIP);
+    }
 
     // --- Блок маркеров: пустая строка, затем до 10 строк (по 1 клавише, белый шрифт) ---
-    int blockTop = padY + 4 * lineH;     // 3 строки инфо + 1 пустая
     for (int i = 0; i < mLines; i++) {
         rcText.top = blockTop + i * lineH;
         if (i == 0 && statusActive) {
@@ -1074,7 +1460,7 @@ void UpdateHelpLayeredWindow(void) {
     enum { N_LINES = 16 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
 
     const wchar_t* lines[N_LINES] = {
-        L"pingres v1.0",
+        L"pingres v1.1",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
         L"",
@@ -1212,6 +1598,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_startTick = GetTickCount();
+            ResolveSplitApi();
             
             // Создаём шрифт с учётом DPI текущего монитора
             RecreateFontsForDpi(hwnd);
@@ -1286,6 +1673,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 
                 g_lastInBytes = currentIn;
                 g_lastOutBytes = currentOut;
+
+                SampleTrafficSplit();
             }
             return 0;
             
