@@ -1219,11 +1219,11 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    // При активном сплите NET/LAN инфо-строк 4 (добавлена LAN), иначе 3.
+    // При сплите NET/LAN те же 3 инфо-строки: uptime + две строки (NET, LAN)
+    // вместо общих Traffic/Speed — высота попапа не меняется.
     BOOL showSplit = (g_splitEnabled && g_splitLanDet) ? TRUE : FALSE;
-    int infoLines = showSplit ? 4 : 3;
-    int h     = MulDiv(PADY96 * 2 + (infoLines + 4) * LINE96 + mLines * LINE96, dpi, 96);
-    int blockTop = padY + (infoLines + 1) * lineH;   // инфо-строки + пустая
+    int h     = MulDiv(PADY96 * 2 + (3 + 4) * LINE96 + mLines * LINE96, dpi, 96);
+    int blockTop = padY + 4 * lineH;   // 3 инфо-строки + пустая
 
     // --- Измеряем реальную ширину самой длинной строки ---
     HDC hdcMeasure = GetDC(NULL);
