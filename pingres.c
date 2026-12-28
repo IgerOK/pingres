@@ -1908,6 +1908,10 @@ void UpdatePopupLayeredWindow(void) {
     const int LINE96 = 21;    // межстрочный шаг
     const int MINW96 = 260;   // минимальная ширина окна
 
+    // Нижние фиксированные строки попапа: одни и те же при замере ширины и отрисовке
+    const wchar_t* lineHelp = L"H - HELP v1.2";
+    const wchar_t* lineMain = L"Alt+Esc - main resolution";
+
     // Блок маркеров из pingres.txt: до 10 строк, по 1 маркеру на строку (белый шрифт).
     // active[i] — активное разрешение (жёлтым справа), если у маркера несколько
     // режимов и текущее разрешение монитора совпадает с одним из них.
@@ -1936,10 +1940,10 @@ void UpdatePopupLayeredWindow(void) {
     int textW = szTraffic.cx;
     // две фиксированные строки внизу
     SIZE szHelp;
-    GetTextExtentPoint32W(hdcMeasure, L"LMB+[H] - HELP", 14, &szHelp);
+    GetTextExtentPoint32W(hdcMeasure, lineHelp, (int)wcslen(lineHelp), &szHelp);
     if (szHelp.cx > textW) textW = szHelp.cx;
     SIZE szMain;
-    GetTextExtentPoint32W(hdcMeasure, L"Alt+Esc - main resolution", 26, &szMain);
+    GetTextExtentPoint32W(hdcMeasure, lineMain, (int)wcslen(lineMain), &szMain);
     if (szMain.cx > textW) textW = szMain.cx;
     if (nMarkerLines > 0) {
         for (int i = 0; i < nMarkerLines; i++) {
@@ -1997,8 +2001,6 @@ void UpdatePopupLayeredWindow(void) {
     wchar_t lineTraffic[96];
     wchar_t lineSpeed[64];
     wchar_t spdIn[24], spdOut[24];
-    const wchar_t* lineHelp = L"H - HELP";
-    const wchar_t* lineMain = L"Alt+Esc - main resolution";
     // Статус действия (~2 с) накладывается на первую строку блока маркеров
     wchar_t lineStatus[48];
     BOOL statusActive = (g_resStatus[0] && GetTickCount() - g_resStatusStart < 2000);
@@ -2169,9 +2171,9 @@ void UpdateHelpLayeredWindow(void) {
     const int PADX96 = 12;
     const int PADY96 = 12;
     const int LINE96 = 21;
-    enum { N_LINES = 24 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
-
-    const wchar_t* lines[N_LINES] = {
+    // Число строк вычисляется из самого массива: при правке текста забытый
+    // счётчик приводил к wcslen(NULL) и падению программы при показе помощи.
+    const wchar_t* const lines[] = {
         L"pingres v1.2",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
@@ -2189,24 +2191,25 @@ void UpdateHelpLayeredWindow(void) {
         L" ЛКМ — drag + попап   |   ПКМ — список программ",
         L" 2×ЛКМ — фиксация попапа | ЛКМ+Esc — выход",
         L" ЛКМ+[0..9] — режим   |   Alt+Esc — исходное",
-        L" [H] — окно помощи (в любой момент)",
+        L" ЛКМ+[H] — это окно помощи",
         L" ПКМ — открыть/закрыть список; 0–9 — запуск/раскрытие",
         L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
         L" Клик по строке — запуск; клик по группе — раскрыть",
         L" Клик по имени группы в шапке — возврат на корень",
         L" Список: номер+имя (путь не виден); имя обязательно",
     };
+    const int nLines = (int)(sizeof(lines) / sizeof(lines[0]));
 
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    int h     = padY * 2 + N_LINES * lineH;
+    int h     = padY * 2 + nLines * lineH;
 
     // --- Ширина под самую длинную строку ---
     HDC hdcMeasure = GetDC(NULL);
     SelectObject(hdcMeasure, g_hFontNormal);
     int textW = 0;
-    for (int i = 0; i < N_LINES; i++) {
+    for (int i = 0; i < nLines; i++) {
         SIZE sz;
         GetTextExtentPoint32W(hdcMeasure, lines[i], (int)wcslen(lines[i]), &sz);
         if (sz.cx > textW) textW = sz.cx;
@@ -2241,7 +2244,7 @@ void UpdateHelpLayeredWindow(void) {
     RECT rcText = { padX, 0, w - padX, 0 };
 
     int top = padY;
-    for (int i = 0; i < N_LINES; i++) {
+    for (int i = 0; i < nLines; i++) {
         rcText.top = top;
         if (i == 0)      SetTextColor(hdcMem, RGB(255, 255, 0));  // заголовок
         else if (i == 6) SetTextColor(hdcMem, RGB(200, 180, 0));  // подпись
@@ -2445,6 +2448,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragStartWindow.x = g_posX; g_dragStartWindow.y = g_posY;
 
             if (g_hwndHelp) ShowWindow(g_hwndHelp, SW_HIDE);
+            // Попап (ЛКМ) должен быть поверх окна списка (ПКМ) во время drag.
+            // Оба окна topmost, поэтому сначала поднимаем список, затем попап:
+            // последний SetWindowPos(HWND_TOPMOST) оказывается выше остальных.
+            if (g_hwndList) SetWindowPos(g_hwndList, HWND_TOPMOST, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (g_hwndPopup) SetWindowPos(g_hwndPopup, HWND_TOPMOST, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             UpdatePopupLayeredWindow();
             ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, ID_TIMER_POPUP, 100, NULL);
