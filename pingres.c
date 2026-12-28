@@ -2550,20 +2550,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         
         case WM_KEYDOWN:
-            if (!g_isDragging) return 0;
             // Цифры 0..9 (основной ряд и numpad) - смена разрешения по маркеру #N из pingres.txt
-            if (wp >= VK_0 && wp <= VK_9) {
-                DoResKey((int)(wp - L'0'));
-                return 0;
-            }
-            if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) {
-                DoResKey((int)(wp - VK_NUMPAD0));
-                return 0;
+            // (работает только при удержании ЛКМ — drag-режим)
+            if (g_isDragging) {
+                if (wp >= VK_0 && wp <= VK_9) {
+                    DoResKey((int)(wp - L'0'));
+                    return 0;
+                }
+                if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) {
+                    DoResKey((int)(wp - VK_NUMPAD0));
+                    return 0;
+                }
             }
             // H (регистр не важен: VK-код одинаков для h и H) — окно помощи
+            // (работает всегда, не только при ЛКМ)
             if (wp == 'H') {
                 ToggleHelpWindow();
-                // Поднимаем окно помощи над списком
                 if (g_hwndHelp) SetWindowPos(g_hwndHelp, HWND_TOPMOST, 0, 0, 0, 0,
                                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
