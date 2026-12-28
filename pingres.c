@@ -842,9 +842,17 @@ static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
         if (secondEq < 0) return;  // нет пути — невалидно
         const wchar_t* pname = line + nameStart;
         const wchar_t* ppath = line + secondEq + 1;
+        // Название обязательно: пустое / только пробелы → строка игнорируется
+        // (не попадает ни в отображение, ни в запуск).
+        int nameLen = secondEq - nameStart;   // имя — от nameStart до разделителя '='
+        int nameHas = 0;
+        for (int k = 0; k < nameLen; k++) {
+            if (line[nameStart + k] != L' ' && line[nameStart + k] != L'\t') { nameHas = 1; break; }
+        }
+        if (!nameHas) return;
         wchar_t nameBuf[96];
-        wcsncpy(nameBuf, pname, 95); nameBuf[95] = 0;
-        if (nameBuf[0] == 0) return;
+        int nc = nameLen < 95 ? nameLen : 94;
+        wcsncpy(nameBuf, pname, nc); nameBuf[nc] = 0;
         LauncherAddProg(*activeGroup, numSlot, nameBuf, ppath);
         return;
     }
@@ -1554,8 +1562,10 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L";   Отсутствие/вне 1..3 — средний. Применяется сразу при перечитывании файла.\n");
     WriteUtf8Line(f, L"; transparent=on/off — прозрачность индикатора: on (по умолчанию) = 50%, off = 100%.\n");
     WriteUtf8Line(f, L"; group=N=Имя — группа (слот N 0..9). Последующие prog= относятся к ней до следующей group=.\n");
-    WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N).\n");
-    WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Вложенность групп — нет (1 уровень).\n");
+    WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N). Имя обязательно.\n");
+    WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Имя обязательно. Вложенность групп — нет (1 уровень).\n");
+    WriteUtf8Line(f, L"; В списке отображаются только номер (если назначен) и имя; путь не виден (используется для запуска).\n");
+    WriteUtf8Line(f, L"; Запись без имени игнорируется (не отображается и не запускается).\n");
     WriteUtf8Line(f, L"; Невалидные пути / пустые группы — строка серая, неактивна. Нумерованных слотов: 0..9 на каждом уровне.\n");
     WriteUtf8Line(f, L"; Примеры (замените на свои программы; невалидные пути автоматически серые):\n");
     WriteUtf8Line(f, L";   group=0=Мои инструменты\n");
@@ -2099,7 +2109,7 @@ void UpdateHelpLayeredWindow(void) {
     const int PADX96 = 12;
     const int PADY96 = 12;
     const int LINE96 = 21;
-    enum { N_LINES = 23 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
+    enum { N_LINES = 24 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
 
     const wchar_t* lines[N_LINES] = {
         L"pingres v1.2",
@@ -2124,6 +2134,7 @@ void UpdateHelpLayeredWindow(void) {
         L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
         L" Клик по строке — запуск; клик по группе — раскрыть",
         L" Клик по имени группы в шапке — возврат на корень",
+        L" Список: номер+имя (путь не виден); имя обязательно",
     };
 
     int padX  = MulDiv(PADX96, dpi, 96);
