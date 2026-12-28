@@ -1190,6 +1190,7 @@ void ListCloseWindow(void) {
     g_listOpen = FALSE;
     g_listLevel = 0;
     g_listHover = -1;
+    g_listRmbDown = FALSE;   // не оставлять расширенный режим «в наследство» следующему открытию
     if (g_hwndList) ShowWindow(g_hwndList, SW_HIDE);
 }
 
@@ -1224,6 +1225,7 @@ void ToggleListWindow(HWND hwndMain) {
             g_listLevel = 0;
     }
     g_listHover = -1;
+    g_listRmbDown = FALSE;
     g_listOpen = TRUE;
     // одна зона справа: скрываем попап и помощь
     if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
@@ -1459,17 +1461,22 @@ void UpdateListLayeredWindow(void) {
     }
 
     // --- Позиционирование рядом с индикатором (справа, выравнивание по центру) ---
+    // anchorH — высота с резервом под расширенную строку пути. Верх окна не
+    // зависит от hover/ПКМ: иначе показ строки пути сдвигал окно по вертикали,
+    // курсор попадал на соседнюю строку и запускался цикл мерцания.
     int mainSize = g_sizes[g_sizeLevel];
     int margin = MulDiv(8, dpi, 96);
+    int baseH = h - hoverPathRows * lineH;
+    int anchorH = baseH + lineH;
     int listX = g_posX + mainSize + margin;
-    int listY = g_posY + (mainSize - h) / 2;
+    int listY = g_posY + (mainSize - baseH) / 2;
     HMONITOR hMonitor = MonitorFromWindow(g_hwndMain, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(MONITORINFO) };
     if (GetMonitorInfoW(hMonitor, &mi)) {
         if (listX + w > mi.rcWork.right) listX = g_posX - w - margin;
         if (listX < mi.rcWork.left) listX = mi.rcWork.left;
         if (listY < mi.rcWork.top) listY = mi.rcWork.top;
-        if (listY + h > mi.rcWork.bottom) listY = mi.rcWork.bottom - h;
+        if (listY + anchorH > mi.rcWork.bottom) listY = mi.rcWork.bottom - anchorH;
     }
 
     POINT ptSrc = { 0, 0 }, ptDst = { listX, listY };
@@ -1484,6 +1491,50 @@ void UpdateListLayeredWindow(void) {
     ReleaseDC(NULL, hdcScreen);
 }
 
+// Определить индекс строки списка по вертикальной координате внутри окна.
+// Учитывает текущую раскладку: при ПКМ над валидной программой под ней
+// показывается строка пути, которая сдвигает нижележащие строки на lineH.
+// Курсор на строке пути относится к той же строке программы — без этого
+// hover перескакивал на соседнюю строку, окно меняло высоту и мерцало.
+int ListHitRow(int relY) {
+    UINT dpi = 96;
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+        if (pGetDpi && g_hwndMain) dpi = pGetDpi(g_hwndMain);
+    }
+    int lineH = MulDiv(24, dpi, 96);
+    int padY = MulDiv(12, dpi, 96);
+    int crumbRows = (g_listLevel > 0) ? 1 : 0;
+    int nRows = ListNumVisibleRows();
+    if (nRows <= 0) return -1;
+    int elemTop = padY + crumbRows * lineH;
+    if (relY < elemTop) return -1;
+    int y = relY - elemTop;
+
+    int pathRow = -1;
+    if (g_listRmbDown && g_listHover >= 0 && g_listHover < nRows) {
+        struct ListRow hr;
+        if (ListGetRow(g_listHover, &hr) &&
+            hr.valid && hr.path && hr.path[0] &&
+            hr.kind != ROW_ROOT_GROUP)
+            pathRow = g_listHover;
+    }
+    int idx;
+    if (pathRow >= 0) {
+        int pathTop = (pathRow + 1) * lineH;
+        if (y >= pathTop && y < pathTop + lineH)
+            return pathRow;                       // строка пути — тот же hover
+        if (y >= pathTop + lineH) idx = (y - lineH) / lineH;
+        else idx = y / lineH;
+    } else {
+        idx = y / lineH;
+    }
+    if (idx < 0 || idx >= nRows) return -1;
+    return idx;
+}
+
 // Обработчик окна списка: наведение, клик по строке/крошкам, клавиши 0-9/
 // ESC/Backspace. Окно принимает фокус (не click-through).
 LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1495,28 +1546,18 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc; GetWindowRect(hwnd, &rc);
             int relX = pt.x - rc.left;
             int relY = pt.y - rc.top;
-            // позиции повторяем из UpdateListLayeredWindow:
-            // padY сверху, [крошки = 1 строка lineH только в группе], затем элементы.
-            UINT dpi = 96;
-            HMODULE hUser = GetModuleHandleW(L"user32.dll");
-            if (hUser) {
-                typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-                PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
-                if (pGetDpi && g_hwndMain) dpi = pGetDpi(g_hwndMain);
+            // Отпускание ПКМ могло потеряться (курсор ушёл из окна списка) —
+            // сверяемся с реальным состоянием кнопки, чтобы расширенный режим
+            // со строкой пути не «залипал» и не вызывал мерцание.
+            BOOL rmbChanged = FALSE;
+            if (g_listRmbDown && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
+                g_listRmbDown = FALSE;
+                rmbChanged = TRUE;
             }
-            int lineH = MulDiv(24, dpi, 96);
-            int padY = MulDiv(12, dpi, 96);
-            int crumbRows = (g_listLevel > 0) ? 1 : 0;
-            int nRows = ListNumVisibleRows();
-            int bodyLines = (nRows > 0) ? nRows : 1;
-            int elemTop = padY + crumbRows * lineH;
             int newHover = -1;
-            if (relY >= elemTop && relY < elemTop + bodyLines * lineH &&
-                relX >= 0 && relX <= (rc.right - rc.left)) {
-                int idx = (relY - elemTop) / lineH;
-                if (idx >= 0 && idx < nRows) newHover = idx;
-            }
-            if (newHover != g_listHover) {
+            if (relX >= 0 && relX <= (rc.right - rc.left))
+                newHover = ListHitRow(relY);
+            if (newHover != g_listHover || rmbChanged) {
                 g_listHover = newHover;
                 UpdateListLayeredWindow();
             }
@@ -1548,7 +1589,6 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int lineH = MulDiv(24, dpi, 96);
             int padY = MulDiv(12, dpi, 96);
             int crumbRows = (g_listLevel > 0) ? 1 : 0;
-            int nRows = ListNumVisibleRows();
             // Клик по имени группы в крошках (только в группе) → возврат на корень.
             int crumbTop = padY;
             if (crumbRows > 0 && relY >= crumbTop && relY < crumbTop + lineH) {
@@ -1556,11 +1596,9 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 UpdateListLayeredWindow();
                 return 0;
             }
-            // Клик по строке элемента (ниже крошек, если они есть).
-            int elemTop = padY + crumbRows * lineH;
-            if (relY < elemTop) return 0;
-            int idx = (relY - elemTop) / lineH;
-            if (idx >= 0 && idx < nRows) {
+            // Клик по строке элемента (раскладка учитывает строку пути при ПКМ).
+            int idx = ListHitRow(relY);
+            if (idx >= 0) {
                 struct ListRow r;
                 if (ListGetRow(idx, &r)) {
                     if (r.kind == ROW_ROOT_GROUP) {
