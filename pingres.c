@@ -4,7 +4,7 @@ pingres.c — мини-индикатор интернета
 Компилятор: Pelles C 14.50 (также MinGW / MSVC)
 Проект: Win32 Application (GUI)
 Subsystem: Windows, Entry point: (авто)
-Libraries: kernel32.lib user32.lib gdi32.lib comctl32.lib wininet.lib advapi32.lib iphlpapi.lib
+Libraries: kernel32.lib user32.lib gdi32.lib comctl32.lib wininet.lib advapi32.lib iphlpapi.lib shell32.lib shell32.lib
 Defines:   UNICODE _UNICODE
 Файл сохранять в UTF-8 with BOM.
 */
@@ -31,6 +31,7 @@ Defines:   UNICODE _UNICODE
 #include <windows.h>
 #include <wininet.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <wchar.h>
 #include <string.h>
 #include <stdio.h>
@@ -862,14 +863,15 @@ void ReadLauncherConfig(void) {
     int len = got;
     int utf16 = 0;
     const wchar_t* wsrc = NULL;   // для UTF-16: указываем на исходный широкий текст
-    if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE)      { p += 2; utf16 = 1; wsrc = (const wchar_t*)p; }
+    int bomBytes = 0;            // сколько байтов BOM было пропущено
+    if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE)      { p += 2; utf16 = 1; wsrc = (const wchar_t*)p; bomBytes = 2; }
     else if (len >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { p += 3; len -= 3; }
-    else if (len >= 2 && p[1] == 0)                      { utf16 = 1; wsrc = (const wchar_t*)p; }
+    else if (len >= 2 && p[1] == 0)                      { utf16 = 1; wsrc = (const wchar_t*)p; bomBytes = 0; }
     if (utf16) {
         // UTF-16LE: читаем строки напрямую как wchar_t (кириллица и ASCII — в порядке).
-        // len — байты; wsrc указывает на текст (для BOM-ветки — после 2-байтового BOM).
+        // wsrc указывает на текст (для BOM-ветки — после 2-байтового BOM).
         const wchar_t* w = wsrc;
-        int wl = utf16 ? (int)((got - ((wsrc == buf + 2) ? 2 : 0)) / 2) : 0;
+        int wl = (int)((got - bomBytes) / 2);
         int i2 = 0;
         int activeGroup2 = -1;
         while (i2 < wl) {
@@ -1112,7 +1114,7 @@ void UpdateListLayeredWindow(void) {
                                ? g_groups[gi].name : NULL;
     // строка крошек
     wchar_t crumbs[200];
-    if (groupName) swprintf(crumbs, 200, L"Корень › %s", groupName);
+    if (groupName) swprintf(crumbs, 200, L"Корень › %ls", groupName);
     else           swprintf(crumbs, 200, L"Корень");
 
     int nRows = ListNumVisibleRows();
@@ -1131,9 +1133,9 @@ void UpdateListLayeredWindow(void) {
         if (!ListGetRow(r, &lr)) continue;
         wchar_t line[160];
         if (lr.kind == ROW_ROOT_GROUP) {
-            swprintf(line, 160, L"%d  %s  ▸", lr.slot, lr.name);
+            swprintf(line, 160, L"%d  %ls  ▸", lr.slot, lr.name);
         } else if (lr.slot >= 0) {
-            swprintf(line, 160, L"%d  %s", lr.slot, lr.name);
+            swprintf(line, 160, L"%d  %ls", lr.slot, lr.name);
         } else {
             wcscpy(line, lr.name);
         }
@@ -1162,7 +1164,7 @@ void UpdateListLayeredWindow(void) {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
     void* pvBits = NULL;
-    HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, NULL, 0);
+    HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
     SelectObject(hdcMem, hbmpMem);
     FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(8, dpi, 96));
 
