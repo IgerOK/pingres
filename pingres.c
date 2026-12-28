@@ -1547,16 +1547,29 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; prog=2=Проводник=C:\\Windows\\explorer.exe\n");
     WriteUtf8Line(f, L"\n");
     BOOL marked = FALSE;
+    // #2 на 1920x1080@60 ставится автоматически, если родное разрешение — 3840x2160
+    // и такая строка есть в списке (иначе — не ставится).
+    BOOL nativeIs4k = (g_nativeMode.dmPelsWidth == 3840 && g_nativeMode.dmPelsHeight == 2160);
+    BOOL marked2 = FALSE;
     for (int i = 0; i < n; i++) {
-        // Первая строка, точно совпадающая с родным режимом, получает маркер #1
-        if (!marked &&
+        BOOL isNative =
             uniq[i].dmPelsWidth == g_nativeMode.dmPelsWidth &&
             uniq[i].dmPelsHeight == g_nativeMode.dmPelsHeight &&
-            uniq[i].dmDisplayFrequency == g_nativeMode.dmDisplayFrequency) {
+            uniq[i].dmDisplayFrequency == g_nativeMode.dmDisplayFrequency;
+        BOOL is1080p60 =
+            uniq[i].dmPelsWidth == 1920 &&
+            uniq[i].dmPelsHeight == 1080 &&
+            uniq[i].dmDisplayFrequency == 60;
+        if (!marked && isNative) {
             fprintf(f, "#1 %ux%u@%lu\n",
                     (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
                     (unsigned long)uniq[i].dmDisplayFrequency);
             marked = TRUE;
+        } else if (nativeIs4k && !marked2 && is1080p60) {
+            fprintf(f, "#2 %ux%u@%lu\n",
+                    (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
+                    (unsigned long)uniq[i].dmDisplayFrequency);
+            marked2 = TRUE;
         } else {
             fprintf(f, "%ux%u@%lu\n",
                     (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
