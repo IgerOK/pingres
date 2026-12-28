@@ -1665,9 +1665,9 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"\n");
     WriteUtf8Line(f, L"; --- Лаунчер (удалите или впишите свои программы): ---\n");
     WriteUtf8Line(f, L"group=1=Мои инструменты\n");
-    WriteUtf8Line(f, L"prog=0=имя1=путь1\n");
-    WriteUtf8Line(f, L"prog=1=имя2=путь2\n");
-    WriteUtf8Line(f, L"prog=2=имя3=путь3\n");
+    WriteUtf8Line(f, L"prog=0=имя1 - изменить в pingres.txt=путь1\n");
+    WriteUtf8Line(f, L"prog=1=имя2 - изменить в pingres.txt=путь2\n");
+    WriteUtf8Line(f, L"prog=2=имя3 - изменить в pingres.txt=путь3\n");
     WriteUtf8Line(f, L"\n");
     // #1 и #2 — фиксированные маркеры, ставятся в САМОМ ВЕРХУ списка
     // разрешений (выше всех найденных строк): #1 = 3840x2160@59,
