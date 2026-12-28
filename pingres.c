@@ -1997,7 +1997,7 @@ void UpdatePopupLayeredWindow(void) {
     wchar_t lineTraffic[96];
     wchar_t lineSpeed[64];
     wchar_t spdIn[24], spdOut[24];
-    const wchar_t* lineHelp = L"LMB+[H] - HELP";
+    const wchar_t* lineHelp = L"H - HELP";
     const wchar_t* lineMain = L"Alt+Esc - main resolution";
     // Статус действия (~2 с) накладывается на первую строку блока маркеров
     wchar_t lineStatus[48];
@@ -2189,7 +2189,7 @@ void UpdateHelpLayeredWindow(void) {
         L" ЛКМ — drag + попап   |   ПКМ — список программ",
         L" 2×ЛКМ — фиксация попапа | ЛКМ+Esc — выход",
         L" ЛКМ+[0..9] — режим   |   Alt+Esc — исходное",
-        L" ЛКМ+[H] — это окно помощи",
+        L" [H] — окно помощи (в любой момент)",
         L" ПКМ — открыть/закрыть список; 0–9 — запуск/раскрытие",
         L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
         L" Клик по строке — запуск; клик по группе — раскрыть",
@@ -2441,6 +2441,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             g_isDragging = TRUE;
             SetCapture(hwnd);
+            SetFocus(hwnd);  // клавиатура к главному окну (для LMB+[H]/[0..9])
             GetCursorPos(&g_dragStartMouse);
             g_dragStartWindow.x = g_posX; g_dragStartWindow.y = g_posY;
 
@@ -2550,27 +2551,26 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         
         case WM_KEYDOWN:
-            // Цифры 0..9 (основной ряд и numpad) - смена разрешения по маркеру #N из pingres.txt
-            // (работает только при удержании ЛКМ — drag-режим)
-            if (g_isDragging) {
-                if (wp >= VK_0 && wp <= VK_9) {
-                    DoResKey((int)(wp - L'0'));
-                    return 0;
-                }
-                if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) {
-                    DoResKey((int)(wp - VK_NUMPAD0));
-                    return 0;
-                }
-            }
-            // H (регистр не важен: VK-код одинаков для h и H) — окно помощи
-            // (работает всегда, не только при ЛКМ)
+            // H (регистр не важен: VK-код одинаков для h и H) — окно помощи,
+            // работает в ЛЮБОЙ момент (не требует удержания ЛКМ)
             if (wp == 'H') {
                 ToggleHelpWindow();
                 if (g_hwndHelp) SetWindowPos(g_hwndHelp, HWND_TOPMOST, 0, 0, 0, 0,
                                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
             }
-            // Esc — выход; Alt+Esc — глобальный хоткей (исходное разрешение)
+            // Ниже — только при удержании ЛКМ (drag-режим)
+            if (!g_isDragging) return 0;
+            // Цифры 0..9 (основной ряд и numpad) - смена разрешения по маркеру #N
+            if (wp >= VK_0 && wp <= VK_9) {
+                DoResKey((int)(wp - L'0'));
+                return 0;
+            }
+            if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) {
+                DoResKey((int)(wp - VK_NUMPAD0));
+                return 0;
+            }
+            // Esc — выход (ЛКМ+Esc, как в документации)
             if (wp == VK_ESCAPE)
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
