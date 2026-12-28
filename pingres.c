@@ -62,8 +62,6 @@ Defines:   UNICODE _UNICODE
 
 // Идентификатор глобального хоткея Alt+Esc (вернуть исходное разрешение)
 #define HOTKEY_ID_RES 1
-// Идентификатор глобального хоткея H (окно помощи)
-#define HOTKEY_ID_HELP 2
 
 // Ключ реестра для сохранения состояния программы
 #define REG_KEY_PATH L"Software\\pingres"
@@ -2692,8 +2690,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     
     // Global Alt+Esc hotkey: restore the native resolution at any time
     RegisterHotKey(g_hwndMain, HOTKEY_ID_RES, MOD_ALT, VK_ESCAPE);
-    // Global H hotkey: toggle the help window at any time
-    RegisterHotKey(g_hwndMain, HOTKEY_ID_HELP, 0, VK_H);
     
     ShowWindow(g_hwndMain, nShow);
     UpdateWindow(g_hwndMain);
