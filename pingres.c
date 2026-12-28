@@ -1671,13 +1671,6 @@ void EnsureResFile(void) {
     fprintf(f, "#2 1920x1080@60\n");
     // #1 и #2 выводятся всегда (фиксированные маркеры наверху).
     for (int i = 0; i < n; i++) {
-        BOOL isTop1 = (uniq[i].dmPelsWidth == 3840 && uniq[i].dmPelsHeight == 2160 &&
-                        uniq[i].dmDisplayFrequency == 59);
-        BOOL isTop2 = (uniq[i].dmPelsWidth == 1920 && uniq[i].dmPelsHeight == 1080 &&
-                        uniq[i].dmDisplayFrequency == 60);
-        if (isTop1 || isTop2) {
-            continue;  // уже наверху как #1/#2, пропускаем
-        }
         fprintf(f, "%ux%u@%lu\n",
                 (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
                 (unsigned long)uniq[i].dmDisplayFrequency);
