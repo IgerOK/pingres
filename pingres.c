@@ -2561,6 +2561,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Esc — выход (только ЛКМ+Esc)
             if (wp == VK_ESCAPE)
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            // H (регистр не важен) — окно помощи
+            if (wp == 'H') {
+                ToggleHelpWindow();
+                return 0;
+            }
             return 0;
             
         // Alt+Esc fallback in case the global hotkey is not registered
@@ -2571,7 +2576,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Global Alt+Esc hotkey: restore native resolution; H: toggle help
         case WM_HOTKEY:
             if (wp == HOTKEY_ID_RES) DoRestoreNative();
-            else if (wp == HOTKEY_ID_HELP) ToggleHelpWindow();
             return 0;
 
         // Окно списка просит переключить себя (ESC на корне)
@@ -2603,7 +2607,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             
         case WM_DESTROY:
             UnregisterHotKey(hwnd, HOTKEY_ID_RES);
-            UnregisterHotKey(hwnd, HOTKEY_ID_HELP);
             KillTimer(hwnd, ID_TIMER_CHECK);
             KillTimer(hwnd, ID_TIMER_POPUP);
             KillTimer(hwnd, ID_TIMER_SPEED_TRACK);
@@ -2689,7 +2692,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     
     // Global Alt+Esc hotkey: restore the native resolution at any time
     RegisterHotKey(g_hwndMain, HOTKEY_ID_RES, MOD_ALT, VK_ESCAPE);
-    // Global H hotkey: toggle help window (работает без фокуса на индикаторе)
+    // Global H hotkey: toggle the help window at any time
     RegisterHotKey(g_hwndMain, HOTKEY_ID_HELP, 0, VK_H);
     
     ShowWindow(g_hwndMain, nShow);
