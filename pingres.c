@@ -2501,6 +2501,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Отпустили ЛКМ — окно списка (ПКМ) снова поверх попапа
                 if (g_hwndList) SetWindowPos(g_hwndList, HWND_TOPMOST, 0, 0, 0, 0,
                                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // Если окно помощи открыто — оно остаётся поверх (не скрывается ResetDragState)
+                if (g_hwndHelp && IsWindowVisible(g_hwndHelp))
+                    SetWindowPos(g_hwndHelp, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             return 0;
         }
@@ -2559,6 +2563,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // H (регистр не важен: VK-код одинаков для h и H) — окно помощи
             if (wp == 'H') {
                 ToggleHelpWindow();
+                // Поднимаем окно помощи над списком
+                if (g_hwndHelp) SetWindowPos(g_hwndHelp, HWND_TOPMOST, 0, 0, 0, 0,
+                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
             }
             // Esc — выход; Alt+Esc — глобальный хоткей (исходное разрешение)
