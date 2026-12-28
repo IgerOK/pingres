@@ -778,6 +778,30 @@ static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
         return;
     }
 
+    if (wcscmp(key, L"transparent") == 0) {
+        // transparent=on/off (или 1/0): on/1 → 50% (g_isTransparent=TRUE),
+        // off/0 → 100% (FALSE). Неизвестное значение — без изменений.
+        int v = valStart;
+        while (v < L && (line[v] == L' ' || line[v] == L'\t')) v++;
+        if (v >= L) return;
+        // Читаем слово до пробела/конца строки (lowercase)
+        wchar_t word[8] = { 0 };
+        int wi = 0;
+        while (v < L && line[v] != L' ' && line[v] != L'\t' && wi < 7) {
+            wchar_t c = line[v];
+            if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+            word[wi++] = c;
+            v++;
+        }
+        word[wi] = 0;
+        if (wcscmp(word, L"on") == 0 || wcscmp(word, L"1") == 0)
+            g_isTransparent = TRUE;
+        else if (wcscmp(word, L"off") == 0 || wcscmp(word, L"0") == 0)
+            g_isTransparent = FALSE;
+        // иначе — без изменений
+        return;
+    }
+
     if (wcscmp(key, L"group") == 0) {
         // group=N=Имя → слот N, имя после второго =
         int eq2 = -1;
@@ -1064,9 +1088,12 @@ void ToggleListWindow(HWND hwndMain) {
     }
     // открытие
     int oldSizeLevel = g_sizeLevel;
-    ReadLauncherConfig();  // перечитывание + применение size=
+    BOOL oldTransparent = g_isTransparent;
+    ReadLauncherConfig();  // перечитывание + применение size= и transparent=
     if (g_sizeLevel != oldSizeLevel) {
         ClampPositionToMonitor(&g_posX, &g_posY, g_sizes[g_sizeLevel]);
+    }
+    if (g_sizeLevel != oldSizeLevel || g_isTransparent != oldTransparent) {
         if (g_hwndMain) UpdateMainLayeredWindow();
     }
     // если открытая группа исчезла после перечитывания — корень
@@ -1525,6 +1552,7 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; --- Лаунчер: окно списка программ открывается одиночным кликом ПКМ по индикатору.\n");
     WriteUtf8Line(f, L"; size=1|2|3 — размер круглого индикатора (1 малый, 2 средний (по умолчанию), 3 большой).\n");
     WriteUtf8Line(f, L";   Отсутствие/вне 1..3 — средний. Применяется сразу при перечитывании файла.\n");
+    WriteUtf8Line(f, L"; transparent=on/off — прозрачность индикатора: on (по умолчанию) = 50%, off = 100%.\n");
     WriteUtf8Line(f, L"; group=N=Имя — группа (слот N 0..9). Последующие prog= относятся к ней до следующей group=.\n");
     WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N).\n");
     WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Вложенность групп — нет (1 уровень).\n");
@@ -1537,6 +1565,7 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"\n");
     fprintf(f, "# speed=off\n");
     fprintf(f, "size=2\n");
+    fprintf(f, "transparent=on\n");
     WriteUtf8Line(f, L"\n");
     // Стартовый набор (коммент) — закомментируем, чтобы не мешали работе.
     // Пользователь раскомментирует и впишет свои пути.
