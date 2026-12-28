@@ -52,7 +52,9 @@ Defines:   UNICODE _UNICODE
 #define WINDOW_CLASS_NAME L"pingres_Class"
 #define POPUP_CLASS_NAME L"pingres_Popup_Class"
 #define HELP_CLASS_NAME  L"pingres_Help_Class"
+#define LIST_CLASS_NAME  L"pingres_List_Class"
 #define WM_APP_CHECK_DONE (WM_APP + 1)
+#define WM_TOGGLE_LIST    (WM_APP + 2)
 #define ID_TIMER_CHECK 1
 #define ID_TIMER_POPUP 2
 #define ID_TIMER_SPEED_TRACK 3
@@ -63,7 +65,57 @@ Defines:   UNICODE _UNICODE
 // Ключ реестра для сохранения состояния программы
 #define REG_KEY_PATH L"Software\\pingres"
 
-// Глобальные переменные состояния приложения
+// Порог одиночного клика ПКМ: смещение ≤ 5 px между WM_RBUTTONDOWN и WM_RBUTTONUP
+#define RMB_CLICK_THRESHOLD 5
+
+// Максимум не нумерованных записей на уровне (практический предел из ТЗ)
+#define MAX_UNNUMBERED 50
+// Максимум нумерованных слотов на уровне — 10 (0..9)
+#define NUM_SLOTS 10
+
+// ============================================================
+//  ДАННЫЕ ОКНА СПИСКА ПРОГРАММ (ЛАУНЧЕР)
+// ============================================================
+// Запись программы: имя, путь, номер слота (-1 — не нумерованная),
+// флаг валидности (файл существует на диске). Валидность пересчитывается
+// при каждом перечитывании pingres.txt.
+struct ProgEntry {
+    wchar_t name[96];
+    wchar_t path[MAX_PATH];
+    int slot;          // -1 = не нумерованная
+    BOOL valid;
+};
+
+// Группа верхнего уровня ("условная папка"). Свойство пространства слотов
+// 0..9 внутри группы независимо от корня и других групп.
+struct GroupEntry {
+    BOOL used;
+    int slot;          // 0..9
+    wchar_t name[96];
+    struct ProgEntry items[MAX_UNNUMBERED + NUM_SLOTS];
+    int nItems;
+    // Слоты групп: кто занял (для дедупликации и валидности раскрытия)
+    BOOL numberedUsed[NUM_SLOTS];
+};
+
+// Уровень корня: программы верхнего уровня + группы. Нумерованные слоты
+// групп и элементов корня — в ОБЩЕМ пространстве 0..9.
+static struct ProgEntry g_rootProgs[MAX_UNNUMBERED + NUM_SLOTS];
+static int g_nRootProgs = 0;
+static BOOL g_rootNumberedUsed[NUM_SLOTS] = { 0 };
+static struct GroupEntry g_groups[NUM_SLOTS];
+static int g_nGroups = 0;
+
+// Состояние окна списка:
+// g_listLevel — 0 = корень, 1..10 = группа по слоту (level-1 = слот)
+static int  g_listLevel = 0;        // 0 = корень; (N+1) = группа со слотом N
+static int  g_listHover = -1;      // индекс строки в текущем виде (-1 = нет)
+static BOOL g_listOpen  = FALSE;
+static POINT g_rmbDownPos = { 0, 0 };
+static BOOL  g_rmbDown   = FALSE;
+
+HWND g_hwndList = NULL;
+
 HWND g_hwndMain = NULL;
 HWND g_hwndPopup = NULL;
 HWND g_hwndHelp = NULL;
@@ -129,6 +181,16 @@ void EnsureResFile(void);
 void DoResKey(int key);
 void DoRestoreNative(void);
 int BuildMarkerLines(wchar_t lines[10][48], wchar_t active[10][48]);
+
+// === Окно списка программ (лаунчер) ===
+void ReadLauncherConfig(void);
+void UpdateListLayeredWindow(void);
+void ToggleListWindow(HWND hwndMain);
+void ListCloseWindow(void);
+void ListPerformLaunch(int row);
+void ListOpenGroupBySlot(int slot);
+int  ListNumVisibleRows(void);
+LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 // Функция сбора сетевой статистики через классический IP Helper API (совместимый со всеми версиями SDK)
 void GetTotalNetworkBytes(ULONGLONG* inBytes, ULONGLONG* outBytes) {
@@ -619,6 +681,743 @@ int BuildMarkerLines(wchar_t lines[10][48], wchar_t active[10][48]) {
     return emitted ? row : 0;
 }
 
+// ============================================================
+//  ОКНО СПИСКА ПРОГРАММ (ЛАУНЧЕР): ПАРСЕР И ДАННЫЕ
+// ============================================================
+
+// Проверка валидности пути: файл/директория существует.
+static BOOL PathIsValid(const wchar_t* p) {
+    if (!p || p[0] == 0) return FALSE;
+    DWORD attr = GetFileAttributesW(p);
+    if (attr == INVALID_FILE_ATTRIBUTES) return FALSE;
+    return TRUE;  // файл или каталог существуют
+}
+
+// Очистка всех данных лаунчера к состоянию "пусто".
+static void LauncherReset(void) {
+    g_nRootProgs = 0;
+    for (int i = 0; i < NUM_SLOTS; i++) g_rootNumberedUsed[i] = FALSE;
+    g_nGroups = 0;
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        g_groups[i].used = FALSE;
+        g_groups[i].slot = i;
+        g_groups[i].name[0] = 0;
+        g_groups[i].nItems = 0;
+        for (int s = 0; s < NUM_SLOTS; s++) g_groups[i].numberedUsed[s] = FALSE;
+    }
+}
+
+// Добавить программу в контекст: activeGroup = -1 → корень, иначе индекс группы.
+// numSlot: -1 = не нумерованная, 0..9 = нумерованный слот.
+// Возвращает TRUE если запись принята (FALSE — слот занят/переполнение).
+static BOOL LauncherAddProg(int activeGroup, int numSlot, const wchar_t* name, const wchar_t* path) {
+    struct ProgEntry* target;
+    if (activeGroup < 0) {
+        if (numSlot >= 0) {
+            if (g_rootNumberedUsed[numSlot]) return FALSE;  // дубль слота — первая побеждает
+            if (g_nRootProgs >= MAX_UNNUMBERED + NUM_SLOTS) return FALSE;
+            g_rootNumberedUsed[numSlot] = TRUE;
+            target = &g_rootProgs[g_nRootProgs++];
+        } else {
+            if (g_nRootProgs >= MAX_UNNUMBERED + NUM_SLOTS) return FALSE;
+            target = &g_rootProgs[g_nRootProgs++];
+        }
+    } else {
+        struct GroupEntry* g = &g_groups[activeGroup];
+        if (numSlot >= 0) {
+            if (g->numberedUsed[numSlot]) return FALSE;
+            if (g->nItems >= MAX_UNNUMBERED + NUM_SLOTS) return FALSE;
+            g->numberedUsed[numSlot] = TRUE;
+            target = &g->items[g->nItems++];
+        } else {
+            if (g->nItems >= MAX_UNNUMBERED + NUM_SLOTS) return FALSE;
+            target = &g->items[g->nItems++];
+        }
+    }
+    wcsncpy(target->name, name, 95); target->name[95] = 0;
+    wcsncpy(target->path, path, MAX_PATH - 1); target->path[MAX_PATH - 1] = 0;
+    target->slot = numSlot;
+    target->valid = PathIsValid(path);
+    return TRUE;
+}
+
+// Разбор одной строки (уже декодированной в wchar_t, без terminator'ов):
+// size=N | group=N=Имя | prog=N=Имя=Путь | prog=Имя=Путь.
+// activeGroup: -1 = верхний уровень, 0..9 = индекс активной группы.
+static void ParseOneLine(const wchar_t* line, int L, int* activeGroup);
+// Финализация: пересчёт g_nGroups по фактически использованным слотам.
+static void FinishLauncherParse(void);
+
+// Разбор одной строки (уже декодированной в wchar_t, без terminator'ов):
+// size=N | group=N=Имя | prog=N=Имя=Путь | prog=Имя=Путь.
+// activeGroup: -1 = верхний уровень, 0..9 = индекс активной группы.
+static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
+    if (L <= 0) return;
+    int eq = -1;
+    for (int k = 0; k < L; k++) if (line[k] == '=') { eq = k; break; }
+    if (eq < 0) return;  // без = — не наша директива
+    int keyLen = eq;
+    wchar_t key[16];
+    if (keyLen > 15) keyLen = 15;
+    for (int k = 0; k < keyLen; k++) {
+        wchar_t c = line[k];
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        key[k] = c;
+    }
+    key[keyLen] = 0;
+    int valStart = eq + 1;
+
+    if (wcscmp(key, L"size") == 0) {
+        int v = valStart;
+        while (v < L && (line[v] == L' ' || line[v] == L'\t')) v++;
+        int num = 0, hasNum = 0;
+        while (v < L && line[v] >= L'0' && line[v] <= L'9') { num = num * 10 + (line[v] - L'0'); hasNum = 1; v++; }
+        if (hasNum && num >= 1 && num <= 3) g_sizeLevel = num - 1;
+        else g_sizeLevel = 1;  // отсутствие/вне 1..3 → средний
+        return;
+    }
+
+    if (wcscmp(key, L"group") == 0) {
+        // group=N=Имя → слот N, имя после второго =
+        int eq2 = -1;
+        for (int k = valStart; k < L; k++) if (line[k] == '=') { eq2 = k; break; }
+        if (eq2 < 0) return;  // без имени — невалидная строка
+        int slot = 0, hasSlot = 0;
+        int s = valStart;
+        while (s < eq2 && line[s] >= L'0' && line[s] <= L'9') { slot = slot * 10 + (line[s] - L'0'); hasSlot = 1; s++; }
+        if (!hasSlot || slot < 0 || slot >= NUM_SLOTS) return;
+        // group= внутри активной группы → новая группа верхнего уровня (вложенность нет)
+        const wchar_t* gname = line + eq2 + 1;
+        if (g_groups[slot].used) return;  // дубль слота — первая побеждает
+        g_groups[slot].used = TRUE;
+        g_groups[slot].slot = slot;
+        g_groups[slot].nItems = 0;
+        for (int x = 0; x < NUM_SLOTS; x++) g_groups[slot].numberedUsed[x] = FALSE;
+        wcsncpy(g_groups[slot].name, gname, 95); g_groups[slot].name[95] = 0;
+        *activeGroup = slot;  // последующие prog= относятся к этой группе
+        return;
+    }
+
+    if (wcscmp(key, L"prog") == 0) {
+        // prog=N=Имя=Путь (нумерованная) или prog=Имя=Путь (не нумерованная)
+        int firstEq = -1;
+        for (int k = valStart; k < L; k++) if (line[k] == '=') { firstEq = k; break; }
+        if (firstEq < 0) return;
+        int numSlot = -1;
+        int nameStart;
+        if (line[valStart] >= L'0' && line[valStart] <= L'9' && firstEq > valStart) {
+            numSlot = line[valStart] - L'0';
+            nameStart = firstEq + 1;
+        } else {
+            nameStart = valStart;
+        }
+        int secondEq = -1;
+        for (int k = nameStart; k < L; k++) if (line[k] == '=') { secondEq = k; break; }
+        if (secondEq < 0) return;  // нет пути — невалидно
+        const wchar_t* pname = line + nameStart;
+        const wchar_t* ppath = line + secondEq + 1;
+        wchar_t nameBuf[96];
+        wcsncpy(nameBuf, pname, 95); nameBuf[95] = 0;
+        if (nameBuf[0] == 0) return;
+        LauncherAddProg(*activeGroup, numSlot, nameBuf, ppath);
+        return;
+    }
+    // остальные директивы (# speed=, маркеры #N, speed=) — не наши; игнорируем.
+}
+
+// Финализация: пересчёт g_nGroups по фактически использованным слотам.
+static void FinishLauncherParse(void) {
+    g_nGroups = 0;
+    for (int s = 0; s < NUM_SLOTS; s++) if (g_groups[s].used) g_nGroups++;
+}
+
+// Чтение директив size=, group=, prog= из pingres.txt.
+// Файл перечитывается при каждом открытии окна списка.
+// size=1|2|3 → g_sizeLevel 0/1/2 (вне диапазона — средний=1).
+// group=N=Имя  — новая группа верхнего уровня (вложенность не поддерживается;
+//   group= внутри активной группы трактуется как новая группа верхнего уровня).
+// prog=N=Имя=Путь  — нумерованная запись (N 0..9);
+// prog=Имя=Путь    — не нумерованная. Контекст — активная группа (до следующей
+//   group= или конца). prog= до первой group= — верхний уровень.
+void ReadLauncherConfig(void) {
+    LauncherReset();
+
+    wchar_t path[MAX_PATH];
+    GetResFilePath(path, MAX_PATH);
+    HANDLE h = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        // файла нет — размер по умолчанию (средний), список пуст
+        g_sizeLevel = 1;
+        return;
+    }
+    static BYTE buf[65536];
+    DWORD got = 0;
+    if (!ReadFile(h, buf, sizeof(buf), &got, NULL)) { CloseHandle(h); g_sizeLevel = 1; return; }
+    CloseHandle(h);
+    if (got == 0) { g_sizeLevel = 1; return; }
+
+    BYTE* p = buf;
+    int len = got;
+    int utf16 = 0;
+    const wchar_t* wsrc = NULL;   // для UTF-16: указываем на исходный широкий текст
+    if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE)      { p += 2; utf16 = 1; wsrc = (const wchar_t*)p; }
+    else if (len >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { p += 3; len -= 3; }
+    else if (len >= 2 && p[1] == 0)                      { utf16 = 1; wsrc = (const wchar_t*)p; }
+    if (utf16) {
+        // UTF-16LE: читаем строки напрямую как wchar_t (кириллица и ASCII — в порядке).
+        // len — байты; wsrc указывает на текст (для BOM-ветки — после 2-байтового BOM).
+        const wchar_t* w = wsrc;
+        int wl = utf16 ? (int)((got - ((wsrc == buf + 2) ? 2 : 0)) / 2) : 0;
+        int i2 = 0;
+        int activeGroup2 = -1;
+        while (i2 < wl) {
+            int ls = i2;
+            while (i2 < wl && w[i2] != L'\n') i2++;
+            int le = i2;
+            if (le > ls && w[le - 1] == L'\r') le--;
+            i2++;  // skip terminator
+            int q = ls;
+            while (q < le && (w[q] == L' ' || w[q] == L'\t')) q++;
+            if (q >= le || w[q] == L';') continue;
+            ParseOneLine((const wchar_t*)w + q, le - q, &activeGroup2);
+        }
+        FinishLauncherParse();
+        return;
+    }
+    // single-byte поток (ASCII / UTF-8 без BOM): декодируем каждую строку в wchar_t
+    int i = 0;
+    int activeGroup = -1;  // -1 = верхний уровень, 0..9 = индекс группы
+    while (i < len) {
+        int ls = i;
+        while (i < len && p[i] != 10) i++;
+        int le = i;
+        if (le > ls && p[le - 1] == 13) le--;
+        i++;  // skip line terminator
+        // trim leading spaces/tabs
+        int q = ls;
+        while (q < le && (p[q] == ' ' || p[q] == 9)) q++;
+        if (q >= le || p[q] == ';') continue;  // пустая/комментарий
+
+        // Декодируем строку в wchar_t (UTF-8 → wide; ASCII — байт:байт).
+        wchar_t wline[256];
+        int wn = 0;
+        int wi = q;
+        while (wi < le && wn < 255) {
+            unsigned char c = p[wi];
+            if (c < 0x80) {
+                wline[wn++] = (wchar_t)c; wi++;
+            } else if ((c & 0xE0) == 0xC0) {
+                if (wi + 1 < le) {
+                    wchar_t ch = (wchar_t)(((c & 0x1F) << 6) | (p[wi+1] & 0x3F));
+                    wline[wn++] = ch; wi += 2;
+                } else { wi = le; }
+            } else if ((c & 0xF0) == 0xE0) {
+                if (wi + 2 < le) {
+                    wchar_t ch = (wchar_t)(((c & 0x0F) << 12) | ((p[wi+1] & 0x3F) << 6) | (p[wi+2] & 0x3F));
+                    wline[wn++] = ch; wi += 3;
+                } else { wi = le; }
+            } else { wi++; }  // неизвестный байт — пропускаем
+        }
+        wline[wn] = 0;
+        if (wn == 0) continue;
+        ParseOneLine(wline, wn, &activeGroup);
+    }
+    FinishLauncherParse();
+}
+
+// ============================================================
+//  ОКНО СПИСКА ПРОГРАММ (ЛАУНЧЕР): СТРОКИ ВИДА И ДЕЙСТВИЯ
+// ============================================================
+// Описатель строки текущего вида. Типы:
+//   ROW_ROOT_GROUP — группа верхнего уровня (раскрытие)
+//   ROW_ROOT_PROG  — программа верхнего уровня
+//   ROW_GRP_PROG   — программа внутри открытой группы
+typedef enum {
+    ROW_ROOT_GROUP = 0,
+    ROW_ROOT_PROG,
+    ROW_GRP_PROG
+} ListRowKind;
+
+struct ListRow {
+    ListRowKind kind;
+    int slot;          // для нумерованных: 0..9; иначе -1
+    BOOL valid;        // активность (валидность/непустота)
+    int groupIndex;    // для ROW_ROOT_GROUP: индекс в g_groups (=слот)
+    const wchar_t* name;
+    const wchar_t* path;
+};
+
+// Число видимых строк в текущем виде (кроме хлебных крошек).
+int ListNumVisibleRows(void) {
+    if (g_listLevel == 0) {
+        int n = 0;
+        for (int s = 0; s < NUM_SLOTS; s++) if (g_groups[s].used) n++; // группы
+        n += g_nRootProgs;                                              // программы корня
+        return n;
+    }
+    int gi = g_listLevel - 1;
+    if (gi < 0 || gi >= NUM_SLOTS || !g_groups[gi].used) return 0;
+    return g_groups[gi].nItems;
+}
+
+// Заполнить строку idx текущего вида (0-based). Возвращает FALSE, если строки нет.
+static BOOL ListGetRow(int idx, struct ListRow* out) {
+    if (g_listLevel == 0) {
+        // Порядок: сначала программы корня (в порядке объявления), затем группы
+        // (по слоту). Группа "съедает" порядок: программы идут сначала.
+        if (idx < g_nRootProgs) {
+            struct ProgEntry* pe = &g_rootProgs[idx];
+            out->kind = ROW_ROOT_PROG;
+            out->slot = pe->slot;
+            out->valid = pe->valid;
+            out->groupIndex = -1;
+            out->name = pe->name;
+            out->path = pe->path;
+            return TRUE;
+        }
+        idx -= g_nRootProgs;
+        // теперь идём по группам по слоту
+        int seen = 0;
+        for (int s = 0; s < NUM_SLOTS; s++) {
+            if (!g_groups[s].used) continue;
+            if (idx == seen) {
+                struct GroupEntry* g = &g_groups[s];
+                int cnt = g->nItems;
+                // группа активна только если не пуста
+                out->kind = ROW_ROOT_GROUP;
+                out->slot = s;
+                out->valid = (cnt > 0);
+                out->groupIndex = s;
+                out->name = g->name;
+                out->path = NULL;
+                return TRUE;
+            }
+            seen++;
+        }
+        return FALSE;
+    } else {
+        int gi = g_listLevel - 1;
+        if (gi < 0 || gi >= NUM_SLOTS || !g_groups[gi].used) return FALSE;
+        if (idx < 0 || idx >= g_groups[gi].nItems) return FALSE;
+        struct ProgEntry* pe = &g_groups[gi].items[idx];
+        out->kind = ROW_GRP_PROG;
+        out->slot = pe->slot;
+        out->valid = pe->valid;
+        out->groupIndex = gi;
+        out->name = pe->name;
+        out->path = pe->path;
+        return TRUE;
+    }
+}
+
+// Запустить программу (валидностью уже проверено вызывающим) и закрыть окно.
+void ListPerformLaunch(int row) {
+    struct ListRow r;
+    if (!ListGetRow(row, &r)) return;
+    if (r.kind == ROW_ROOT_GROUP) {  // группа — навигация, не запуск
+        ListOpenGroupBySlot(r.groupIndex);
+        return;
+    }
+    if (!r.valid || r.path == NULL || r.path[0] == 0) return;
+    if (GetFileAttributesW(r.path) == INVALID_FILE_ATTRIBUTES) return;
+    // Запуск без ожидания; окно закрываем после
+    ShellExecuteW(NULL, L"open", r.path, NULL, NULL, SW_SHOWNORMAL);
+    ListCloseWindow();
+}
+
+// Открыть группу по её слоту (g_listLevel = слот+1). Пустые — не открываются.
+void ListOpenGroupBySlot(int slot) {
+    if (slot < 0 || slot >= NUM_SLOTS || !g_groups[slot].used) return;
+    if (g_groups[slot].nItems == 0) return; // пустая группа — не раскрываем
+    g_listLevel = slot + 1;
+    g_listHover = -1;
+    if (g_hwndList) {
+        UpdateListLayeredWindow();
+    }
+}
+
+// Закрыть окно списка (независимо от уровня).
+void ListCloseWindow(void) {
+    g_listOpen = FALSE;
+    g_listLevel = 0;
+    g_listHover = -1;
+    if (g_hwndList) ShowWindow(g_hwndList, SW_HIDE);
+}
+
+// Открыть/закрыть окно списка. При открытии: перечитать файл, если открытая
+// группа исчезла — возврат на корень. Скрыть попап/помощь (одна зона).
+void ToggleListWindow(HWND hwndMain) {
+    if (!g_hwndList) return;
+    if (g_listOpen) {
+        ListCloseWindow();
+        // если ЛКМ удержана (drag) — вернуть попап
+        if (g_isDragging && g_hwndPopup) {
+            UpdatePopupLayeredWindow();
+            ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+    // открытие
+    ReadLauncherConfig();  // перечитывание + применение size=
+    // если открытая группа исчезла после перечитывания — корень
+    if (g_listLevel > 0) {
+        int gi = g_listLevel - 1;
+        if (gi >= NUM_SLOTS || !g_groups[gi].used || g_groups[gi].nItems == 0)
+            g_listLevel = 0;
+    }
+    g_listHover = -1;
+    g_listOpen = TRUE;
+    // одна зона справа: скрываем попап и помощь
+    if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
+    if (g_hwndHelp)  ShowWindow(g_hwndHelp, SW_HIDE);
+    UpdateListLayeredWindow();
+    ShowWindow(g_hwndList, SW_SHOWNOACTIVATE);
+    // окно списка должно принимать клавиатуру — активизируем его
+    SetFocus(g_hwndList);
+    SetForegroundWindow(g_hwndList);
+}
+
+// Отрисовка окна списка программ: чёрный фон со скруглёнными углами,
+// хлебные крошки (Корень › Имя группы), строки (цифры/▸ жёлтые, имена
+// белые, невалидные — серые), hover-строка — инверсия (белый фон, чёрный
+// текст). Ширина под самую длинную строку, высота под число строк.
+void UpdateListLayeredWindow(void) {
+    if (!g_hwndList || !g_hFontNormal) return;
+
+    // --- DPI ---
+    UINT dpi = 96;
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+        if (pGetDpi && g_hwndMain) dpi = pGetDpi(g_hwndMain);
+    }
+
+    const int PADX96 = 14;    // отступ слева/справа
+    const int PADY96 = 12;    // отступ сверху/снизу
+    const int LINE96 = 24;    // межстрочный шаг (чуть больше попапа — читабельность списка)
+    const int MINW96 = 240;
+    int lineH = MulDiv(LINE96, dpi, 96);
+    int padX = MulDiv(PADX96, dpi, 96);
+    int padY = MulDiv(PADY96, dpi, 96);
+
+    // --- Хлебные крошки ---
+    // Корневой уровень: строка крошек = "Корень". В группе: "Корень > Имя".
+    // Крошки занимают одну строку вверху окна; ниже — пустая строка-разделитель;
+    // затем строки элементов.
+    int gi = (g_listLevel > 0) ? g_listLevel - 1 : -1;
+    const wchar_t* groupName = (gi >= 0 && gi < NUM_SLOTS && g_groups[gi].used)
+                               ? g_groups[gi].name : NULL;
+    // строка крошек
+    wchar_t crumbs[200];
+    if (groupName) swprintf(crumbs, 200, L"Корень › %s", groupName);
+    else           swprintf(crumbs, 200, L"Корень");
+
+    int nRows = ListNumVisibleRows();
+    // общее число рисуемых строк: 1 (крошки) + nRows элементов
+    // (если nRows==0 — заглушка "Нет программ"; она учитывается в nRows==0 → 1 строка)
+    int bodyLines = (nRows > 0) ? nRows : 1;
+    int h = padY * 2 + lineH /*крошки*/ + bodyLines * lineH;
+
+    // --- Ширина: крошки + самая длинная строка элемента ---
+    HDC hdcMeasure = GetDC(NULL);
+    SelectObject(hdcMeasure, g_hFontNormal);
+    SIZE szCrumbs; GetTextExtentPoint32W(hdcMeasure, crumbs, (int)wcslen(crumbs), &szCrumbs);
+    int textW = szCrumbs.cx;
+    struct ListRow lr;
+    for (int r = 0; r < nRows; r++) {
+        if (!ListGetRow(r, &lr)) continue;
+        wchar_t line[160];
+        if (lr.kind == ROW_ROOT_GROUP) {
+            swprintf(line, 160, L"%d  %s  ▸", lr.slot, lr.name);
+        } else if (lr.slot >= 0) {
+            swprintf(line, 160, L"%d  %s", lr.slot, lr.name);
+        } else {
+            wcscpy(line, lr.name);
+        }
+        SIZE sz; GetTextExtentPoint32W(hdcMeasure, line, (int)wcslen(line), &sz);
+        if (sz.cx > textW) textW = sz.cx;
+    }
+    if (nRows == 0) {
+        SIZE sz; GetTextExtentPoint32W(hdcMeasure, L"Нет программ", 12, &sz);
+        if (sz.cx > textW) textW = sz.cx;
+    }
+    ReleaseDC(NULL, hdcMeasure);
+
+    int w = textW + padX * 2;
+    int minW = MulDiv(MINW96, dpi, 96);
+    if (w < minW) w = minW;
+
+    // --- Буфер + фон ---
+    HDC hdcScreen = GetDC(NULL);
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    int nSavedDC = SaveDC(hdcMem);
+    BITMAPINFO bmi; ZeroMemory(&bmi, sizeof(BITMAPINFO));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* pvBits = NULL;
+    HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, NULL, 0);
+    SelectObject(hdcMem, hbmpMem);
+    FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(8, dpi, 96));
+
+    SetBkMode(hdcMem, TRANSPARENT);
+    SelectObject(hdcMem, g_hFontNormal);
+
+    int top = padY;
+    // --- Хлебные крошки: белым, разделитель › жёлтым ---
+    {
+        RECT rc = { padX, top, w - padX, top + lineH };
+        if (groupName) {
+            // рисуем "Корень" белым, " › " жёлтым, имя белым
+            const wchar_t* pre = L"Корень";
+            const wchar_t* sep = L" › ";
+            DrawTextW(hdcMem, pre, -1, &rc, DT_NOCLIP | DT_LEFT);
+            SIZE sPre;
+            GetTextExtentPoint32W(hdcMem, pre, (int)wcslen(pre), &sPre);
+            int xAfterPre = padX + sPre.cx;
+            // separator
+            SetTextColor(hdcMem, RGB(255, 220, 0));
+            RECT rcSep = { xAfterPre, top, w - padX, top + lineH };
+            DrawTextW(hdcMem, sep, -1, &rcSep, DT_NOCLIP | DT_LEFT);
+            SIZE sSepSize; GetTextExtentPoint32W(hdcMem, sep, 3, &sSepSize);
+            int xAfterSep = xAfterPre + sSepSize.cx;
+            SetTextColor(hdcMem, RGB(255, 255, 255));
+            RECT rcName = { xAfterSep, top, w - padX, top + lineH };
+            DrawTextW(hdcMem, groupName, -1, &rcName, DT_NOCLIP | DT_LEFT);
+        } else {
+            SetTextColor(hdcMem, RGB(255, 255, 255));
+            DrawTextW(hdcMem, crumbs, -1, &rc, DT_NOCLIP | DT_LEFT);
+        }
+    }
+    top += lineH;
+
+    // --- Строки элементов ---
+    for (int r = 0; r < nRows; r++) {
+        if (!ListGetRow(r, &lr)) continue;
+        BOOL isHover = (r == g_listHover);
+        // hover-фон: инверсия — белый прямоугольник на всю ширину строки
+        if (isHover) {
+            DWORD* pixels = (DWORD*)pvBits;
+            int rowTop = top, rowH = lineH;
+            for (int yy = rowTop; yy < rowTop + rowH && yy < h; yy++)
+                for (int xx = 0; xx < w; xx++) {
+                    DWORD p = pixels[yy * w + xx];
+                    if (p != 0) pixels[yy * w + xx] = (p & 0xFF000000) | 0xFFFFFF;
+                }
+        }
+        int baseColor = isHover ? RGB(0,0,0) : (lr.valid ? RGB(255,255,255) : RGB(120,120,120));
+        int accentColor = isHover ? RGB(200,150,0) : RGB(255,220,0);
+
+        if (lr.kind == ROW_ROOT_GROUP) {
+            // <цифра>  <Имя>  ▸
+            wchar_t num[8]; swprintf(num, 8, L"%d", lr.slot);
+            wchar_t arrow[4] = L"  ▸";
+            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            RECT rcNum = { padX, top, w - padX, top + lineH };
+            DrawTextW(hdcMem, num, -1, &rcNum, DT_NOCLIP | DT_LEFT);
+            SIZE szNum, szArrow;
+            GetTextExtentPoint32W(hdcMem, num, (int)wcslen(num), &szNum);
+            GetTextExtentPoint32W(hdcMem, arrow, 4, &szArrow);
+            int xName = padX + szNum.cx + MulDiv(8, dpi, 96);
+            RECT rcName = { xName, top, w - padX, top + lineH };
+            SetTextColor(hdcMem, baseColor);
+            DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
+            int xArrow = w - padX - szArrow.cx;
+            RECT rcArrow = { xArrow, top, w - padX, top + lineH };
+            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            DrawTextW(hdcMem, arrow, -1, &rcArrow, DT_NOCLIP | DT_LEFT);
+        } else if (lr.slot >= 0) {
+            // <цифра>  <Имя>
+            wchar_t num[8]; swprintf(num, 8, L"%d", lr.slot);
+            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            RECT rcNum = { padX, top, w - padX, top + lineH };
+            DrawTextW(hdcMem, num, -1, &rcNum, DT_NOCLIP | DT_LEFT);
+            SIZE szNum; GetTextExtentPoint32W(hdcMem, num, (int)wcslen(num), &szNum);
+            int xName = padX + szNum.cx + MulDiv(8, dpi, 96);
+            RECT rcName = { xName, top, w - padX, top + lineH };
+            SetTextColor(hdcMem, baseColor);
+            DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
+        } else {
+            // <Имя>
+            RECT rcName = { padX, top, w - padX, top + lineH };
+            SetTextColor(hdcMem, baseColor);
+            DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
+        }
+        top += lineH;
+    }
+
+    // --- Заглушка ---
+    if (nRows == 0) {
+        RECT rcEmpty = { padX, top, w - padX, top + lineH };
+        SetTextColor(hdcMem, RGB(120,120,120));
+        DrawTextW(hdcMem, L"Нет программ", -1, &rcEmpty, DT_NOCLIP | DT_LEFT);
+    }
+
+    // --- Корректируем альфа-канал для букв/инверсии ---
+    DWORD* pixels = (DWORD*)pvBits;
+    for (int i = 0; i < w * h; i++) {
+        DWORD p = pixels[i];
+        if ((p & 0xFF000000) == 0 && (p & 0x00FFFFFF) != 0) pixels[i] |= (255u << 24);
+    }
+
+    // --- Позиционирование рядом с индикатором (справа, выравнивание по центру) ---
+    int mainSize = g_sizes[g_sizeLevel];
+    int margin = MulDiv(8, dpi, 96);
+    int listX = g_posX + mainSize + margin;
+    int listY = g_posY + (mainSize - h) / 2;
+    HMONITOR hMonitor = MonitorFromWindow(g_hwndMain, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(MONITORINFO) };
+    if (GetMonitorInfoW(hMonitor, &mi)) {
+        if (listX + w > mi.rcWork.right) listX = g_posX - w - margin;
+        if (listX < mi.rcWork.left) listX = mi.rcWork.left;
+        if (listY < mi.rcWork.top) listY = mi.rcWork.top;
+        if (listY + h > mi.rcWork.bottom) listY = mi.rcWork.bottom - h;
+    }
+
+    POINT ptSrc = { 0, 0 }, ptDst = { listX, listY };
+    SIZE sizeWindow = { w, h };
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_hwndList, hdcScreen, &ptDst, &sizeWindow,
+                        hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
+
+    RestoreDC(hdcMem, nSavedDC);
+    DeleteObject(hbmpMem);
+    DeleteDC(hdcMem);
+    ReleaseDC(NULL, hdcScreen);
+}
+
+// Обработчик окна списка: наведение, клик по строке/крошкам, клавиши 0-9/
+// ESC/Backspace. Окно принимает фокус (не click-through).
+LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_MOUSEMOVE: {
+            POINT pt; GetCursorPos(&pt);
+            RECT rc; GetWindowRect(hwnd, &rc);
+            int relX = pt.x - rc.left;
+            int relY = pt.y - rc.top;
+            // позиции крошек/элементов повторяем из UpdateListLayeredWindow:
+            // padY сверху, крошки = 1 строка lineH, затем элементы.
+            UINT dpi = 96;
+            HMODULE hUser = GetModuleHandleW(L"user32.dll");
+            if (hUser) {
+                typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+                PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+                if (pGetDpi && g_hwndMain) dpi = pGetDpi(g_hwndMain);
+            }
+            int lineH = MulDiv(24, dpi, 96);
+            int padY = MulDiv(12, dpi, 96);
+            int nRows = ListNumVisibleRows();
+            int bodyLines = (nRows > 0) ? nRows : 1;
+            int elemTop = padY + lineH;
+            int newHover = -1;
+            if (relY >= elemTop && relY < elemTop + bodyLines * lineH &&
+                relX >= 0 && relX <= (rc.right - rc.left)) {
+                int idx = (relY - elemTop) / lineH;
+                if (idx >= 0 && idx < nRows) newHover = idx;
+            }
+            if (newHover != g_listHover) {
+                g_listHover = newHover;
+                UpdateListLayeredWindow();
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt; GetCursorPos(&pt);
+            RECT rc; GetWindowRect(hwnd, &rc);
+            int relX = pt.x - rc.left;
+            int relY = pt.y - rc.top;
+            UINT dpi = 96;
+            HMODULE hUser = GetModuleHandleW(L"user32.dll");
+            if (hUser) {
+                typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+                PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+                if (pGetDpi && g_hwndMain) dpi = pGetDpi(g_hwndMain);
+            }
+            int lineH = MulDiv(24, dpi, 96);
+            int padY = MulDiv(12, dpi, 96);
+            int nRows = ListNumVisibleRows();
+            // Клик по "Корень" в крошках (слева) → возврат на корень.
+            int crumbTop = padY;
+            if (relY >= crumbTop && relY < crumbTop + lineH) {
+                if (g_listLevel > 0) {
+                    HDC m = GetDC(NULL); SelectObject(m, g_hFontNormal);
+                    SIZE sz; GetTextExtentPoint32W(m, L"Корень", 6, &sz);
+                    ReleaseDC(NULL, m);
+                    if (relX < sz.cx) { g_listLevel = 0; g_listHover = -1; UpdateListLayeredWindow(); return 0; }
+                }
+                return 0;  // клик по имени группы в крошках — ничего не делает
+            }
+            // Клик по строке элемента (ниже крошек).
+            int elemTop = padY + lineH;
+            if (relY < elemTop) return 0;
+            int idx = (relY - elemTop) / lineH;
+            if (idx >= 0 && idx < nRows) {
+                struct ListRow r;
+                if (ListGetRow(idx, &r)) {
+                    if (r.kind == ROW_ROOT_GROUP) {
+                        if (r.valid) ListOpenGroupBySlot(r.groupIndex);
+                        // пустая группа — клик ничего не делает
+                    } else if (r.valid && r.path && r.path[0]) {
+                        ListPerformLaunch(idx);
+                    }
+                    // невалидная — ничего не происходит
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            int key = -1;
+            if (wp >= VK_0 && wp <= VK_9) key = (int)(wp - L'0');
+            else if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) key = (int)(wp - VK_NUMPAD0);
+
+            if (key >= 0) {
+                // Горячая клавиша 0-9: текущий уровень.
+                struct ListRow r;
+                // ищем строку с этим слотом на текущем уровне
+                int nRows = ListNumVisibleRows();
+                int hit = -1;
+                for (int rix = 0; rix < nRows; rix++) {
+                    if (ListGetRow(rix, &r) && r.slot == key) { hit = rix; break; }
+                }
+                if (hit >= 0) {
+                    struct ListRow rr; ListGetRow(hit, &rr);
+                    if (rr.kind == ROW_ROOT_GROUP) {
+                        if (rr.valid) ListOpenGroupBySlot(rr.groupIndex);
+                    } else if (rr.valid) {
+                        ListPerformLaunch(hit);
+                    }
+                }
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                if (g_listLevel > 0) { g_listLevel = 0; g_listHover = -1; UpdateListLayeredWindow(); }
+                else if (g_hwndMain) PostMessageW(g_hwndMain, WM_TOGGLE_LIST, 0, 0);
+                return 0;
+            }
+            if (wp == VK_BACK) {
+                if (g_listLevel > 0) { g_listLevel = 0; g_listHover = -1; UpdateListLayeredWindow(); }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_ACTIVATE:
+            // при деактивации (запущенная программа украла фокус) — если окно всё
+            // ещё открыто и пользователь не запустил из него, просто остаёмся;
+            // закрытие только явное (ESC/ПКМ/запуск).
+            return 0;
+        case WM_MOUSELEAVE:
+            if (g_listHover != -1) { g_listHover = -1; UpdateListLayeredWindow(); }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 // Зафиксировать исходное (родное) разрешение и имя устройства монитора.
 // Вызывается один раз при старте, ДО любой смены разрешения.
 void CaptureNativeMode(void) {
@@ -730,6 +1529,13 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; По умолчанию маркер #1 стоит на текущем разрешении (первая строка списка).\n");
     WriteUtf8Line(f, L"; Опция строки скорости в попапе: # speed=on (показано) или # speed=off (скрыто); по умолчанию выключено.\n");
     WriteUtf8Line(f, L"; Локальный IPv4-адрес первого сетевого адаптера показывается серой строкой IP: x.x.x.x в попапе.\n");
+    WriteUtf8Line(f, L"; --- Лаунчер: окно списка программ открывается одиночным кликом ПКМ по индикатору.\n");
+    WriteUtf8Line(f, L"; size=1|2|3 — размер круглого индикатора (1 малый, 2 средний (по умолчанию), 3 большой).\n");
+    WriteUtf8Line(f, L";   Отсутствие/вне 1..3 — средний. Применяется сразу при перечитывании файла.\n");
+    WriteUtf8Line(f, L"; group=N=Имя — группа (слот N 0..9). Последующие prog= относятся к ней до следующей group=.\n");
+    WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N).\n");
+    WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Вложенность групп — нет (1 уровень).\n");
+    WriteUtf8Line(f, L"; Невалидные пути / пустые группы — строка серая, неактивна. Нумерованных слотов: 0..9 на каждом уровне.\n");
     WriteUtf8Line(f, L"\n");
     fprintf(f, "# speed=off\n");
     WriteUtf8Line(f, L"\n");
@@ -1244,10 +2050,10 @@ void UpdateHelpLayeredWindow(void) {
     const int PADX96 = 12;
     const int PADY96 = 12;
     const int LINE96 = 21;
-    enum { N_LINES = 17 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
+    enum { N_LINES = 22 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
 
     const wchar_t* lines[N_LINES] = {
-        L"pingres v1.1",
+        L"pingres v1.2",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
         L"",
@@ -1257,13 +2063,17 @@ void UpdateHelpLayeredWindow(void) {
         L" • 10 слотов клавиш [0..9]",
         L" • режимы в pingres.txt (маркеры #N)",
         L" • локальный IP + строка скорости (опция # speed=on/off)",
+        L" • лаунчер: окно списка программ (ПКМ), size=/prog=/group=",
         L" • авто-возврат исходного разрешения при выходе",
         L"",
         L"Управление:",
-        L" ЛКМ — drag + попап   |   ПКМ — размер",
+        L" ЛКМ — drag + попап   |   ПКМ — список программ",
         L" 2×ЛКМ — фиксация попапа | ЛКМ+Esc — выход",
         L" ЛКМ+[0..9] — режим   |   Alt+Esc — исходное",
         L" ЛКМ+[H] — это окно помощи",
+        L" ПКМ — открыть/закрыть список; 0–9 — запуск/раскрытие",
+        L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
+        L" Клик по строке — запуск; клик по группе — раскрыть",
     };
 
     int padX  = MulDiv(PADX96, dpi, 96);
@@ -1410,6 +2220,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 POPUP_CLASS_NAME, NULL, WS_POPUP, 0, 0, 1, 1, hwnd, NULL, GetModuleHandle(NULL), NULL);
             g_hwndHelp = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 HELP_CLASS_NAME, NULL, WS_POPUP, 0, 0, 1, 1, hwnd, NULL, GetModuleHandle(NULL), NULL);
+            g_hwndList = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                LIST_CLASS_NAME, NULL, WS_POPUP, 0, 0, 1, 1, hwnd, NULL, GetModuleHandle(NULL), NULL);
                 
             SetTimer(hwnd, ID_TIMER_CHECK, 10, NULL);
             SetTimer(hwnd, ID_TIMER_SPEED_TRACK, 1000, NULL);
@@ -1528,6 +2340,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_posY = newY;
                 UpdateMainLayeredWindow();
                 UpdatePopupLayeredWindow();
+                // открытое окно списка следует за индикатором (уровень сохраняется)
+                if (g_listOpen) UpdateListLayeredWindow();
             }
             return 0;
         }
@@ -1571,16 +2385,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
             
+        // ПКМ: одиночный клик (≤ 5px) открывает/закрывает окно списка. Перетаскивание
+        // ПКМ полностью игнорируется (ранее смена размера) — отключено по ТЗ.
         case WM_RBUTTONDOWN: {
-            int oldSize = g_sizes[g_sizeLevel];
-            g_sizeLevel = (g_sizeLevel + 1) % 3;
-            int newSize = g_sizes[g_sizeLevel];
-            g_posX = g_posX + (oldSize - newSize) / 2;
-            g_posY = g_posY + (oldSize - newSize) / 2;
-            ClampPositionToMonitor(&g_posX, &g_posY, newSize);
-            UpdateMainLayeredWindow();
-            if (g_isDragging) UpdatePopupLayeredWindow();
-            if (g_hwndHelp) ShowWindow(g_hwndHelp, SW_HIDE);
+            g_rmbDown = TRUE;
+            GetCursorPos(&g_rmbDownPos);
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            if (g_rmbDown) {
+                g_rmbDown = FALSE;
+                POINT pNow; GetCursorPos(&pNow);
+                int dx = pNow.x - g_rmbDownPos.x;
+                int dy = pNow.y - g_rmbDownPos.y;
+                if (dx * dx + dy * dy <= RMB_CLICK_THRESHOLD * RMB_CLICK_THRESHOLD)
+                    ToggleListWindow(hwnd);
+            }
             return 0;
         }
         
@@ -1615,6 +2435,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == HOTKEY_ID_RES) DoRestoreNative();
             return 0;
 
+        // Окно списка просит переключить себя (ESC на корне)
+        case WM_TOGGLE_LIST:
+            if (g_listOpen) {
+                ListCloseWindow();
+                if (g_isDragging && g_hwndPopup) {
+                    UpdatePopupLayeredWindow();
+                    ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
+                }
+            }
+            return 0;
+
         case WM_CLOSE:
             SaveSettings();
             // Если разрешение менялось за сессию — вернуть исходное
@@ -1623,6 +2454,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_hwndHelp) {
                 DestroyWindow(g_hwndHelp);
                 g_hwndHelp = NULL;
+            }
+            if (g_hwndList) {
+                DestroyWindow(g_hwndList);
+                g_hwndList = NULL;
             }
             DestroyWindow(hwnd);
             return 0;
@@ -1682,6 +2517,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     
     wc.lpfnWndProc = HelpWndProc;
     wc.lpszClassName = HELP_CLASS_NAME;
+    wc.style = 0;
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = ListWndProc;
+    wc.lpszClassName = LIST_CLASS_NAME;
     wc.style = 0;
     RegisterClassExW(&wc);
     
