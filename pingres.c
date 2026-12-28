@@ -800,18 +800,19 @@ static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
     }
 
     if (wcscmp(key, L"prog") == 0) {
-        // prog=N=Имя=Путь (нумерованная) или prog=Имя=Путь (не нумерованная)
-        int firstEq = -1;
-        for (int k = valStart; k < L; k++) if (line[k] == '=') { firstEq = k; break; }
-        if (firstEq < 0) return;
+        // prog=N=Имя=Путь (нумерованная: N 0..9) или prog=Имя=Путь (не нумерованная).
+        // Нумерованная, когда первый символ после "prog=" — цифра И второй — "=".
         int numSlot = -1;
         int nameStart;
-        if (line[valStart] >= L'0' && line[valStart] <= L'9' && firstEq > valStart) {
+        if (valStart < L && line[valStart] >= L'0' && line[valStart] <= L'9' &&
+            valStart + 1 < L && line[valStart + 1] == L'=') {
             numSlot = line[valStart] - L'0';
-            nameStart = firstEq + 1;
+            nameStart = valStart + 2;  // после "N="
         } else {
-            nameStart = valStart;
+            nameStart = valStart;      // сразу имя
         }
+        // Теперь nameStart указывает на Имя (до следующего =).
+        // Ищем разделитель Имя=Путь — ПЕРВЫЙ = после nameStart.
         int secondEq = -1;
         for (int k = nameStart; k < L; k++) if (line[k] == '=') { secondEq = k; break; }
         if (secondEq < 0) return;  // нет пути — невалидно
@@ -1062,7 +1063,12 @@ void ToggleListWindow(HWND hwndMain) {
         return;
     }
     // открытие
+    int oldSizeLevel = g_sizeLevel;
     ReadLauncherConfig();  // перечитывание + применение size=
+    if (g_sizeLevel != oldSizeLevel) {
+        ClampPositionToMonitor(&g_posX, &g_posY, g_sizes[g_sizeLevel]);
+        if (g_hwndMain) UpdateMainLayeredWindow();
+    }
     // если открытая группа исчезла после перечитывания — корень
     if (g_listLevel > 0) {
         int gi = g_listLevel - 1;
@@ -1298,6 +1304,8 @@ void UpdateListLayeredWindow(void) {
 // ESC/Backspace. Окно принимает фокус (не click-through).
 LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_NCHITTEST:
+            return HTCLIENT;  // окно списка всегда принимает клики (не click-through)
         case WM_MOUSEMOVE: {
             POINT pt; GetCursorPos(&pt);
             RECT rc; GetWindowRect(hwnd, &rc);
