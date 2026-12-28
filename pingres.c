@@ -112,12 +112,9 @@ static int g_nGroups = 0;
 static int  g_listLevel = 0;        // 0 = корень; (N+1) = группа со слотом N
 static int  g_listHover = -1;      // индекс строки в текущем виде (-1 = нет)
 static BOOL g_listOpen  = FALSE;
+static BOOL g_listRmbDown = FALSE; // ПКМ удержан в окне списка → расширенный режим
 static POINT g_rmbDownPos = { 0, 0 };
 static BOOL  g_rmbDown   = FALSE;
-
-// Временный hint: путь выделенной (красной) строки при ПКМ, показывается в попапе
-static wchar_t g_rmbPathHint[MAX_PATH] = { 0 };
-static BOOL g_rmbPathHintActive = FALSE;
 
 HWND g_hwndList = NULL;
 
@@ -1077,6 +1074,7 @@ void ListOpenGroupBySlot(int slot) {
     }
 }
 
+
 // Закрыть окно списка (независимо от уровня).
 void ListCloseWindow(void) {
     g_listOpen = FALSE;
@@ -1084,6 +1082,7 @@ void ListCloseWindow(void) {
     g_listHover = -1;
     if (g_hwndList) ShowWindow(g_hwndList, SW_HIDE);
 }
+
 
 // Открыть/закрыть окно списка. При открытии: перечитать файл, если открытая
 // группа исчезла — возврат на корень. Скрыть попап/помощь (одна зона).
@@ -1169,7 +1168,18 @@ void UpdateListLayeredWindow(void) {
     // общее число рисуемых строк: [крошки (только в группе)] + nRows элементов
     // (если nRows==0 — заглушка "Нет программ"; она учитывается в nRows==0 → 1 строка)
     int bodyLines = (nRows > 0) ? nRows : 1;
-    int h = padY * 2 + crumbRows * lineH + bodyLines * lineH;
+
+    // Расширенный режим: строка с полным путём показывается ТОЛЬКО при ПКМ,
+    // когда выделенная (красная) строка — программа. Наведение — компактно.
+    int hoverPathRows = 0;
+    if (g_listRmbDown && g_listHover >= 0 && g_listHover < nRows) {
+        struct ListRow hr;
+        if (ListGetRow(g_listHover, &hr) &&
+            hr.valid && hr.path && hr.path[0] &&
+            hr.kind != ROW_ROOT_GROUP)
+            hoverPathRows = 1;
+    }
+    int h = padY * 2 + crumbRows * lineH + bodyLines * lineH + hoverPathRows * lineH;
 
     // --- Ширина: крошки (только в группе) + самая длинная строка элемента ---
     HDC hdcMeasure = GetDC(NULL);
@@ -1196,6 +1206,19 @@ void UpdateListLayeredWindow(void) {
     if (nRows == 0) {
         SIZE sz; GetTextExtentPoint32W(hdcMeasure, L"Нет программ", 12, &sz);
         if (sz.cx > textW) textW = sz.cx;
+    }
+    // При ПКМ ширина учитывает и полный путь выделенной строки (расширенный режим)
+    if (g_listRmbDown && g_listHover >= 0 && g_listHover < nRows) {
+        struct ListRow hr;
+        if (ListGetRow(g_listHover, &hr) &&
+            hr.valid && hr.path && hr.path[0] &&
+            hr.kind != ROW_ROOT_GROUP) {
+            int pathLen = (int)wcslen(hr.path);
+            int maxChars = 300;
+            if (pathLen > maxChars) pathLen = maxChars;
+            SIZE szPath; GetTextExtentPoint32W(hdcMeasure, hr.path, pathLen, &szPath);
+            if (szPath.cx > textW) textW = szPath.cx;
+        }
     }
     ReleaseDC(NULL, hdcMeasure);
 
@@ -1233,6 +1256,16 @@ void UpdateListLayeredWindow(void) {
 
     // --- Строки элементов ---
     // Наведение: текст красным (без инверсии фона).
+    struct ListRow pathRow = { 0 }; // для расширенной строки с путём
+    if (g_listRmbDown && g_listHover >= 0 && g_listHover < nRows) {
+        if (ListGetRow(g_listHover, &pathRow) &&
+            pathRow.valid && pathRow.path && pathRow.path[0] &&
+            pathRow.kind != ROW_ROOT_GROUP)
+            ; // pathRow заполнен
+        else
+            pathRow.path = NULL; // не показываем
+    }
+
     for (int r = 0; r < nRows; r++) {
         if (!ListGetRow(r, &lr)) continue;
         BOOL isHover = (r == g_listHover);
@@ -1283,6 +1316,22 @@ void UpdateListLayeredWindow(void) {
             DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
         }
         top += lineH;
+
+        // Расширенная строка: путь выделенного элемента (сразу после красной строки)
+        if (isHover && pathRow.path) {
+            int pathLen = (int)wcslen(pathRow.path);
+            int maxChars = 300;
+            if (pathLen > maxChars) pathLen = maxChars;
+            wchar_t pathStr[320];
+            wcsncpy(pathStr, pathRow.path, 300);
+            pathStr[300] = 0;
+            if (pathLen < 300) pathStr[pathLen] = 0;
+            else pathStr[300] = '.'; // эллипсис в конце
+            RECT rcPath = { padX, top, w - padX, top + lineH };
+            SetTextColor(hdcMem, RGB(150, 150, 150)); // серый
+            DrawTextW(hdcMem, pathStr, -1, &rcPath, DT_NOCLIP | DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            top += lineH;
+        }
     }
 
     // --- Заглушка ---
@@ -1361,6 +1410,18 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_listHover = newHover;
                 UpdateListLayeredWindow();
             }
+            return 0;
+        }
+        case WM_RBUTTONDOWN: {
+            // ПКМ по красной строке — расширенный режим (путь в том же окне списка).
+            g_listRmbDown = TRUE;
+            if (g_listHover >= 0) UpdateListLayeredWindow();
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            // Отпустили ПКМ — обратно компактно.
+            g_listRmbDown = FALSE;
+            UpdateListLayeredWindow();
             return 0;
         }
         case WM_LBUTTONDOWN: {
@@ -1868,8 +1929,8 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 4 + (g_rmbPathHintActive ? 1 : 0)) * LINE96 + mLines * LINE96, dpi, 96);
-    int blockTop = padY + (infoTopLines + (g_rmbPathHintActive ? 1 : 0)) * lineH;
+    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 4) * LINE96 + mLines * LINE96, dpi, 96);
+    int blockTop = padY + infoTopLines * lineH;
 
     // --- Измеряем реальную ширину самой длинной строки ---
     HDC hdcMeasure = GetDC(NULL);
@@ -1901,12 +1962,6 @@ void UpdatePopupLayeredWindow(void) {
         SIZE szDiag;
         GetTextExtentPoint32W(hdcMeasure, L"IP: 000.000.000.000", 20, &szDiag);
         if (szDiag.cx > textW) textW = szDiag.cx;
-    }
-    // Hint-строка (путь выделенной строки при ПКМ) — расширить окно под неё
-    if (g_rmbPathHintActive && g_rmbPathHint[0]) {
-        SIZE szPath;
-        GetTextExtentPoint32W(hdcMeasure, g_rmbPathHint, (int)wcslen(g_rmbPathHint), &szPath);
-        if (szPath.cx > textW) textW = szPath.cx;
     }
     ReleaseDC(NULL, hdcMeasure);
 
@@ -1987,28 +2042,6 @@ void UpdatePopupLayeredWindow(void) {
     SetTextColor(hdcMem, RGB(128, 128, 128));
     int top = padY;
     rcText.top = top; DrawTextW(hdcMem, lineDiag1, -1, &rcText, DT_NOCLIP); top += lineH;
-
-    // --- Hint: путь выделенной строки (ПКМ в списке) — серая строка под IP ---
-    if (g_rmbPathHintActive && g_rmbPathHint[0]) {
-        SetTextColor(hdcMem, RGB(128, 128, 128));
-        // Усечь путь до ширины окна, если длинный (без эллипсиса — просто обрезка)
-        SIZE szPath;
-        GetTextExtentPoint32W(hdcMem, g_rmbPathHint, (int)wcslen(g_rmbPathHint), &szPath);
-        if (szPath.cx > (w - padX * 2)) {
-            // бинарный поиск по длине, чтобы вписать в ширину
-            int lo = 0, hi = (int)wcslen(g_rmbPathHint);
-            while (lo < hi) {
-                int mid = (lo + hi + 1) / 2;
-                SIZE szT; GetTextExtentPoint32W(hdcMem, g_rmbPathHint, mid, &szT);
-                if (szT.cx <= (w - padX * 2)) lo = mid; else hi = mid - 1;
-            }
-            wchar_t clipped[MAX_PATH];
-            wcsncpy(clipped, g_rmbPathHint, lo); clipped[lo] = 0;
-            rcText.top = top; DrawTextW(hdcMem, clipped, -1, &rcText, DT_NOCLIP); top += lineH;
-        } else {
-            rcText.top = top; DrawTextW(hdcMem, g_rmbPathHint, -1, &rcText, DT_NOCLIP); top += lineH;
-        }
-    }
 
     // --- Основной текст: uptime, traffic, [speed] ---
     SetTextColor(hdcMem, RGB(255, 255, 0));
@@ -2483,29 +2516,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN: {
             g_rmbDown = TRUE;
             GetCursorPos(&g_rmbDownPos);
-            // ПКМ по выделенной строке в списке — показать путь в попапе (hint)
-            if (g_listOpen && g_listHover >= 0) {
-                struct ListRow r;
-                if (ListGetRow(g_listHover, &r) && r.path && r.path[0] &&
-                    r.kind != ROW_ROOT_GROUP) {
-                    wcscpy(g_rmbPathHint, r.path);
-                    g_rmbPathHintActive = TRUE;
-                    if (g_hwndPopup) {
-                        UpdatePopupLayeredWindow();
-                        ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
-                    }
-                }
-            }
             return 0;
         }
         case WM_RBUTTONUP: {
             if (g_rmbDown) {
                 g_rmbDown = FALSE;
-                // Скрыть hint и попап (если не зафиксирован)
-                if (g_rmbPathHintActive && !g_popupPinned) {
-                    g_rmbPathHintActive = FALSE;
-                    if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
-                }
                 POINT pNow; GetCursorPos(&pNow);
                 int dx = pNow.x - g_rmbDownPos.x;
                 int dy = pNow.y - g_rmbDownPos.y;
