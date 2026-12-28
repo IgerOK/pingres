@@ -1327,7 +1327,6 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             POINT pt; GetCursorPos(&pt);
             RECT rc; GetWindowRect(hwnd, &rc);
-            int relX = pt.x - rc.left;
             int relY = pt.y - rc.top;
             UINT dpi = 96;
             HMODULE hUser = GetModuleHandleW(L"user32.dll");
