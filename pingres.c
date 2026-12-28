@@ -62,6 +62,8 @@ Defines:   UNICODE _UNICODE
 
 // Идентификатор глобального хоткея Alt+Esc (вернуть исходное разрешение)
 #define HOTKEY_ID_RES 1
+// Идентификатор глобального хоткея H (окно помощи)
+#define HOTKEY_ID_HELP 2
 
 // Ключ реестра для сохранения состояния программы
 #define REG_KEY_PATH L"Software\\pingres"
@@ -2441,16 +2443,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             g_isDragging = TRUE;
             SetCapture(hwnd);
-            SetFocus(hwnd);  // клавиатура к главному окну (для LMB+[H]/[0..9])
             GetCursorPos(&g_dragStartMouse);
             g_dragStartWindow.x = g_posX; g_dragStartWindow.y = g_posY;
 
             if (g_hwndHelp) ShowWindow(g_hwndHelp, SW_HIDE);
-            // Попап (ЛКМ) должен быть поверх окна списка (ПКМ)
-            if (g_hwndList) SetWindowPos(g_hwndList, HWND_BOTTOM, 0, 0, 0, 0,
-                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(g_hwndPopup, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             UpdatePopupLayeredWindow();
             ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, ID_TIMER_POPUP, 100, NULL);
@@ -2551,14 +2547,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         
         case WM_KEYDOWN:
-            // H (регистр не важен: VK-код одинаков для h и H) — окно помощи,
-            // работает в ЛЮБОЙ момент (не требует удержания ЛКМ)
-            if (wp == 'H') {
-                ToggleHelpWindow();
-                if (g_hwndHelp) SetWindowPos(g_hwndHelp, HWND_TOPMOST, 0, 0, 0, 0,
-                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                return 0;
-            }
             // Ниже — только при удержании ЛКМ (drag-режим)
             if (!g_isDragging) return 0;
             // Цифры 0..9 (основной ряд и numpad) - смена разрешения по маркеру #N
@@ -2570,7 +2558,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DoResKey((int)(wp - VK_NUMPAD0));
                 return 0;
             }
-            // Esc — выход (ЛКМ+Esc, как в документации)
+            // Esc — выход (только ЛКМ+Esc)
             if (wp == VK_ESCAPE)
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
@@ -2580,9 +2568,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_ESCAPE && g_isDragging) DoRestoreNative();
             return 0;
 
-        // Global Alt+Esc hotkey: restore the native resolution
+        // Global Alt+Esc hotkey: restore native resolution; H: toggle help
         case WM_HOTKEY:
             if (wp == HOTKEY_ID_RES) DoRestoreNative();
+            else if (wp == HOTKEY_ID_HELP) ToggleHelpWindow();
             return 0;
 
         // Окно списка просит переключить себя (ESC на корне)
@@ -2614,6 +2603,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             
         case WM_DESTROY:
             UnregisterHotKey(hwnd, HOTKEY_ID_RES);
+            UnregisterHotKey(hwnd, HOTKEY_ID_HELP);
             KillTimer(hwnd, ID_TIMER_CHECK);
             KillTimer(hwnd, ID_TIMER_POPUP);
             KillTimer(hwnd, ID_TIMER_SPEED_TRACK);
@@ -2699,6 +2689,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     
     // Global Alt+Esc hotkey: restore the native resolution at any time
     RegisterHotKey(g_hwndMain, HOTKEY_ID_RES, MOD_ALT, VK_ESCAPE);
+    // Global H hotkey: toggle help window (работает без фокуса на индикаторе)
+    RegisterHotKey(g_hwndMain, HOTKEY_ID_HELP, 0, VK_H);
     
     ShowWindow(g_hwndMain, nShow);
     UpdateWindow(g_hwndMain);
