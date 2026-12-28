@@ -1112,28 +1112,33 @@ void UpdateListLayeredWindow(void) {
     int padY = MulDiv(PADY96, dpi, 96);
 
     // --- Хлебные крошки ---
-    // Корневой уровень: строка крошек = "Корень". В группе: "Корень > Имя".
-    // Крошки занимают одну строку вверху окна; ниже — пустая строка-разделитель;
-    // затем строки элементов.
+    // Строка крошек рисуется только ВНУТРИ группы и содержит ТОЛЬКО имя группы
+    // (без «Корень» — избыточно и занимает место). На корне строки нет вовсе.
+    // Клик по имени группы в крошках — возврат на корень (вместо клика по «Корень»);
+    // также ESC/Backspace.
     int gi = (g_listLevel > 0) ? g_listLevel - 1 : -1;
     const wchar_t* groupName = (gi >= 0 && gi < NUM_SLOTS && g_groups[gi].used)
                                ? g_groups[gi].name : NULL;
-    // строка крошек
+    // строка крошек: только имя группы (NULL на корне → строки нет)
     wchar_t crumbs[200];
-    if (groupName) swprintf(crumbs, 200, L"Корень › %ls", groupName);
-    else           swprintf(crumbs, 200, L"Корень");
+    if (groupName) swprintf(crumbs, 200, L"%ls", groupName);
+    else           crumbs[0] = 0;
+    int crumbRows = groupName ? 1 : 0;  // число занятых строк крошек
 
     int nRows = ListNumVisibleRows();
-    // общее число рисуемых строк: 1 (крошки) + nRows элементов
+    // общее число рисуемых строк: [крошки (только в группе)] + nRows элементов
     // (если nRows==0 — заглушка "Нет программ"; она учитывается в nRows==0 → 1 строка)
     int bodyLines = (nRows > 0) ? nRows : 1;
-    int h = padY * 2 + lineH /*крошки*/ + bodyLines * lineH;
+    int h = padY * 2 + crumbRows * lineH + bodyLines * lineH;
 
-    // --- Ширина: крошки + самая длинная строка элемента ---
+    // --- Ширина: крошки (только в группе) + самая длинная строка элемента ---
     HDC hdcMeasure = GetDC(NULL);
     SelectObject(hdcMeasure, g_hFontNormal);
-    SIZE szCrumbs; GetTextExtentPoint32W(hdcMeasure, crumbs, (int)wcslen(crumbs), &szCrumbs);
-    int textW = szCrumbs.cx;
+    int textW = 0;
+    if (crumbRows > 0) {
+        SIZE szCrumbs; GetTextExtentPoint32W(hdcMeasure, crumbs, (int)wcslen(crumbs), &szCrumbs);
+        textW = szCrumbs.cx;
+    }
     struct ListRow lr;
     for (int r = 0; r < nRows; r++) {
         if (!ListGetRow(r, &lr)) continue;
@@ -1178,32 +1183,13 @@ void UpdateListLayeredWindow(void) {
     SelectObject(hdcMem, g_hFontNormal);
 
     int top = padY;
-    // --- Хлебные крошки: белым, разделитель › жёлтым ---
-    {
+    // --- Хлебные крошки: только имя группы (в группе); на корне строки нет ---
+    if (crumbRows > 0) {
         RECT rc = { padX, top, w - padX, top + lineH };
-        if (groupName) {
-            // рисуем "Корень" белым, " › " жёлтым, имя белым
-            const wchar_t* pre = L"Корень";
-            const wchar_t* sep = L" › ";
-            DrawTextW(hdcMem, pre, -1, &rc, DT_NOCLIP | DT_LEFT);
-            SIZE sPre;
-            GetTextExtentPoint32W(hdcMem, pre, (int)wcslen(pre), &sPre);
-            int xAfterPre = padX + sPre.cx;
-            // separator
-            SetTextColor(hdcMem, RGB(255, 220, 0));
-            RECT rcSep = { xAfterPre, top, w - padX, top + lineH };
-            DrawTextW(hdcMem, sep, -1, &rcSep, DT_NOCLIP | DT_LEFT);
-            SIZE sSepSize; GetTextExtentPoint32W(hdcMem, sep, 3, &sSepSize);
-            int xAfterSep = xAfterPre + sSepSize.cx;
-            SetTextColor(hdcMem, RGB(255, 255, 255));
-            RECT rcName = { xAfterSep, top, w - padX, top + lineH };
-            DrawTextW(hdcMem, groupName, -1, &rcName, DT_NOCLIP | DT_LEFT);
-        } else {
-            SetTextColor(hdcMem, RGB(255, 255, 255));
-            DrawTextW(hdcMem, crumbs, -1, &rc, DT_NOCLIP | DT_LEFT);
-        }
+        SetTextColor(hdcMem, RGB(255, 255, 255));
+        DrawTextW(hdcMem, groupName, -1, &rc, DT_NOCLIP | DT_LEFT);
+        top += lineH;
     }
-    top += lineH;
 
     // --- Строки элементов ---
     // Наведение: текст красным (без инверсии фона).
@@ -1310,8 +1296,8 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc; GetWindowRect(hwnd, &rc);
             int relX = pt.x - rc.left;
             int relY = pt.y - rc.top;
-            // позиции крошек/элементов повторяем из UpdateListLayeredWindow:
-            // padY сверху, крошки = 1 строка lineH, затем элементы.
+            // позиции повторяем из UpdateListLayeredWindow:
+            // padY сверху, [крошки = 1 строка lineH только в группе], затем элементы.
             UINT dpi = 96;
             HMODULE hUser = GetModuleHandleW(L"user32.dll");
             if (hUser) {
@@ -1321,9 +1307,10 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int lineH = MulDiv(24, dpi, 96);
             int padY = MulDiv(12, dpi, 96);
+            int crumbRows = (g_listLevel > 0) ? 1 : 0;
             int nRows = ListNumVisibleRows();
             int bodyLines = (nRows > 0) ? nRows : 1;
-            int elemTop = padY + lineH;
+            int elemTop = padY + crumbRows * lineH;
             int newHover = -1;
             if (relY >= elemTop && relY < elemTop + bodyLines * lineH &&
                 relX >= 0 && relX <= (rc.right - rc.left)) {
@@ -1350,20 +1337,17 @@ LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int lineH = MulDiv(24, dpi, 96);
             int padY = MulDiv(12, dpi, 96);
+            int crumbRows = (g_listLevel > 0) ? 1 : 0;
             int nRows = ListNumVisibleRows();
-            // Клик по "Корень" в крошках (слева) → возврат на корень.
+            // Клик по имени группы в крошках (только в группе) → возврат на корень.
             int crumbTop = padY;
-            if (relY >= crumbTop && relY < crumbTop + lineH) {
-                if (g_listLevel > 0) {
-                    HDC m = GetDC(NULL); SelectObject(m, g_hFontNormal);
-                    SIZE sz; GetTextExtentPoint32W(m, L"Корень", 6, &sz);
-                    ReleaseDC(NULL, m);
-                    if (relX < sz.cx) { g_listLevel = 0; g_listHover = -1; UpdateListLayeredWindow(); return 0; }
-                }
-                return 0;  // клик по имени группы в крошках — ничего не делает
+            if (crumbRows > 0 && relY >= crumbTop && relY < crumbTop + lineH) {
+                g_listLevel = 0; g_listHover = -1;
+                UpdateListLayeredWindow();
+                return 0;
             }
-            // Клик по строке элемента (ниже крошек).
-            int elemTop = padY + lineH;
+            // Клик по строке элемента (ниже крошек, если они есть).
+            int elemTop = padY + crumbRows * lineH;
             if (relY < elemTop) return 0;
             int idx = (relY - elemTop) / lineH;
             if (idx >= 0 && idx < nRows) {
@@ -2073,7 +2057,7 @@ void UpdateHelpLayeredWindow(void) {
     const int PADX96 = 12;
     const int PADY96 = 12;
     const int LINE96 = 21;
-    enum { N_LINES = 22 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
+    enum { N_LINES = 23 };   // const int не подходит: Pelles C (C89) не примет его в размере массива
 
     const wchar_t* lines[N_LINES] = {
         L"pingres v1.2",
@@ -2097,6 +2081,7 @@ void UpdateHelpLayeredWindow(void) {
         L" ПКМ — открыть/закрыть список; 0–9 — запуск/раскрытие",
         L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
         L" Клик по строке — запуск; клик по группе — раскрыть",
+        L" Клик по имени группы в шапке — возврат на корень",
     };
 
     int padX  = MulDiv(PADX96, dpi, 96);
