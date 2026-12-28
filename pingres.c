@@ -2440,6 +2440,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragStartWindow.x = g_posX; g_dragStartWindow.y = g_posY;
 
             if (g_hwndHelp) ShowWindow(g_hwndHelp, SW_HIDE);
+            // Попап (ЛКМ) должен быть поверх окна списка (ПКМ)
+            if (g_hwndList) SetWindowPos(g_hwndList, HWND_BOTTOM, 0, 0, 0, 0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(g_hwndPopup, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             UpdatePopupLayeredWindow();
             ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, ID_TIMER_POPUP, 100, NULL);
@@ -2488,6 +2493,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     lastLBtnUpTick = now;
                 }
                 ResetDragState(hwnd);
+                // Отпустили ЛКМ — окно списка (ПКМ) снова поверх попапа
+                if (g_hwndList) SetWindowPos(g_hwndList, HWND_TOPMOST, 0, 0, 0, 0,
+                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             return 0;
         }
