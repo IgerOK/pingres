@@ -142,15 +142,28 @@ POINT g_dragStartWindow;
 // Дескрипторы графических объектов (шрифты)
 HFONT g_hFontNormal = NULL;
 
-// Глобальные переменные для учета сетевого трафика
-ULONGLONG g_initialInBytes = 0;
-ULONGLONG g_initialOutBytes = 0;
+// Глобальные переменные для учета сетевого трафика.
+// Итог накапливается по дельтам счётчиков каждого интерфейса (dwIndex),
+// поэтому разрыв/пересоздание соединения и сброс счётчиков не дают скачка.
+ULONGLONG g_totalInBytes = 0;
+ULONGLONG g_totalOutBytes = 0;
+
+#define MAX_TRAFFIC_IFS 128
+#define TRAFFIC_IF_NAME_LEN 256
+typedef struct {
+    WCHAR name[TRAFFIC_IF_NAME_LEN];
+    DWORD inOctets;
+    DWORD outOctets;
+    DWORD lastSeen;
+    BOOL  used;
+} TrafficIfState;
+static TrafficIfState g_trafficIfs[MAX_TRAFFIC_IFS];
+static BOOL g_trafficInitialized = FALSE;
 
 // Переменные для учета мгновенной скорости
-ULONGLONG g_lastInBytes = 0;
-ULONGLONG g_lastOutBytes = 0;
 double g_currentSpeedInKb = 0.0;
 double g_currentSpeedOutKb = 0.0;
+static DWORD g_lastTrafficTick = 0;
 
 // Смена разрешения на лету: родный DEVMODE, имя устройства, флаг изменения
 // и строка статуса для попапа (видна ~2 с после каждого действия)
@@ -167,7 +180,7 @@ const int g_sizes[] = { 30, 50, 70 };
 void LoadSettings(void);
 void SaveSettings(void);
 void ClampPositionToMonitor(int* x, int* y, int size);
-void GetTotalNetworkBytes(ULONGLONG* inBytes, ULONGLONG* outBytes);
+void SampleTraffic(void);
 
 DWORD WINAPI NetworkCheckThread(LPVOID lpParam);
 void UpdateMainLayeredWindow(void);
@@ -194,27 +207,111 @@ void ListOpenGroupBySlot(int slot);
 int  ListNumVisibleRows(void);
 LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
-// Функция сбора сетевой статистики через классический IP Helper API (совместимый со всеми версиями SDK)
-void GetTotalNetworkBytes(ULONGLONG* inBytes, ULONGLONG* outBytes) {
-    *inBytes = 0;
-    *outBytes = 0;
-    
+// Учёт трафика через классический IP Helper API (совместимый со всеми версиями SDK).
+// Раз в секунду читаем счётчики всех не-loopback интерфейсов и накапливаем дельты
+// отдельно по каждому интерфейсу (ключ — имя интерфейса, оно стабильно при
+// пересоздании соединения).
+//   • первый успешный снимок после старта программы — только база (трафик до
+//     запуска не входит в итог);
+//   • интерфейс, созданный уже во время сессии, — все его счётчики относятся к
+//     сессии и начисляются сразу;
+//   • сброс счётчика (стал меньше) — начисляются байты, прошедшие после сброса
+//     (текущее значение счётчика), а не ноль;
+//   • уменьшение при переходе через 4 ГБ — 32-битное переполнение, разность по
+//     модулю и есть прирост;
+//   • пропавший интерфейс не забывается: при возврате с прежними счётчиками
+//     считается обычная дельта, при сбросе — байты после сброса.
+// Итог в g_totalInBytes/g_totalOutBytes никогда не уменьшается и не переполняется
+// из-за разрыва/нового соединения.
+void SampleTraffic(void) {
+    DWORD now = GetTickCount();
+    ULONGLONG addedIn = 0, addedOut = 0;
+    BOOL seen[MAX_TRAFFIC_IFS] = { 0 };
+    BOOL got = FALSE;
+
     ULONG dwSize = 0;
-    if (GetIfTable(NULL, &dwSize, FALSE) == ERROR_INSUFFICIENT_BUFFER) {
-        MIB_IFTABLE* pIfTable = (MIB_IFTABLE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwSize);
-        if (pIfTable) {
-            if (GetIfTable(pIfTable, &dwSize, FALSE) == NO_ERROR) {
-                for (ULONG i = 0; i < pIfTable->dwNumEntries; i++) {
-                    if (pIfTable->table[i].dwType != IF_TYPE_SOFTWARE_LOOPBACK && 
-                        pIfTable->table[i].dwOperStatus == MIB_IF_OPER_STATUS_OPERATIONAL) {
-                        *inBytes += pIfTable->table[i].dwInOctets;
-                        *outBytes += pIfTable->table[i].dwOutOctets;
-                    }
+    if (GetIfTable(NULL, &dwSize, FALSE) != ERROR_INSUFFICIENT_BUFFER) return;
+    MIB_IFTABLE* pIfTable = (MIB_IFTABLE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwSize);
+    if (!pIfTable) return;
+    if (GetIfTable(pIfTable, &dwSize, FALSE) == NO_ERROR) {
+        got = TRUE;
+        for (ULONG r = 0; r < pIfTable->dwNumEntries; r++) {
+            MIB_IFROW* row = &pIfTable->table[r];
+            if (row->dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+
+            WCHAR ifname[TRAFFIC_IF_NAME_LEN];
+            wcsncpy(ifname, row->wszName, TRAFFIC_IF_NAME_LEN - 1);
+            ifname[TRAFFIC_IF_NAME_LEN - 1] = 0;
+
+            int found = -1, freeSlot = -1, oldestSlot = -1;
+            int i;
+            for (i = 0; i < MAX_TRAFFIC_IFS; i++) {
+                if (g_trafficIfs[i].used) {
+                    if (wcscmp(g_trafficIfs[i].name, ifname) == 0) { found = i; break; }
+                    // кандидат на переиспользование — давно пропавший интерфейс
+                    if (!seen[i] && (oldestSlot < 0 ||
+                        g_trafficIfs[i].lastSeen < g_trafficIfs[oldestSlot].lastSeen))
+                        oldestSlot = i;
+                } else if (freeSlot < 0) {
+                    freeSlot = i;
                 }
             }
-            HeapFree(GetProcessHeap(), 0, pIfTable);
+            if (found < 0) {
+                if (freeSlot >= 0) found = freeSlot;
+                else if (oldestSlot >= 0) found = oldestSlot;
+                else continue;                   // все 128 слотов заняты видимыми интерфейсами
+                g_trafficIfs[found].used = TRUE;
+                wcsncpy(g_trafficIfs[found].name, ifname, TRAFFIC_IF_NAME_LEN - 1);
+                g_trafficIfs[found].name[TRAFFIC_IF_NAME_LEN - 1] = 0;
+                g_trafficIfs[found].inOctets = row->dwInOctets;
+                g_trafficIfs[found].outOctets = row->dwOutOctets;
+                g_trafficIfs[found].lastSeen = now;
+                // После первого снимка новый интерфейс создан внутри сессии:
+                // все его счётчики — это трафик текущей сессии.
+                if (g_trafficInitialized) {
+                    addedIn  += row->dwInOctets;
+                    addedOut += row->dwOutOctets;
+                }
+            } else {
+                g_trafficIfs[found].lastSeen = now;
+                DWORD prevIn  = g_trafficIfs[found].inOctets;
+                DWORD prevOut = g_trafficIfs[found].outOctets;
+                DWORD dIn, dOut;
+
+                if (row->dwInOctets >= prevIn) {
+                    dIn = row->dwInOctets - prevIn;
+                } else {
+                    DWORD wrapped = row->dwInOctets - prevIn;   // по модулю 2^32
+                    if (wrapped <= 0x80000000u) dIn = wrapped;  // 32-битное переполнение
+                    else dIn = row->dwInOctets;                 // сброс: байты после сброса
+                }
+                if (row->dwOutOctets >= prevOut) {
+                    dOut = row->dwOutOctets - prevOut;
+                } else {
+                    DWORD wrapped = row->dwOutOctets - prevOut;
+                    if (wrapped <= 0x80000000u) dOut = wrapped;
+                    else dOut = row->dwOutOctets;
+                }
+                addedIn  += dIn;
+                addedOut += dOut;
+                g_trafficIfs[found].inOctets = row->dwInOctets;
+                g_trafficIfs[found].outOctets = row->dwOutOctets;
+            }
+            seen[found] = TRUE;
         }
     }
+    HeapFree(GetProcessHeap(), 0, pIfTable);
+    if (!got) return;
+
+    DWORD elapsed = now - g_lastTrafficTick;
+    if (elapsed == 0) elapsed = 1;
+    g_lastTrafficTick = now;
+
+    g_trafficInitialized = TRUE;
+    g_totalInBytes  += addedIn;
+    g_totalOutBytes += addedOut;
+    g_currentSpeedInKb  = (double)addedIn  / 1024.0 * 1000.0 / (double)elapsed;
+    g_currentSpeedOutKb = (double)addedOut / 1024.0 * 1000.0 / (double)elapsed;
 }
 
 // ============================================================
@@ -1628,6 +1725,7 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; Клавиши 1..9 и 0 (при зажатой ЛКМ на индикаторе) привязаны к маркерам #N строк этого файла.\n");
     WriteUtf8Line(f, L"; Alt+Esc (в любой момент) — вернуться к исходному разрешению, зафиксированному при старте программы.\n");
     WriteUtf8Line(f, L"; ЛКМ+H (регистр не важен) — окно помощи (программа, автор, лицензия); клик по окну — закрыть.\n");
+    WriteUtf8Line(f, L"; ЛКМ+E (регистр не важен) — открыть этот файл для редактирования.\n");
     WriteUtf8Line(f, L"; При выходе из программы исходное разрешение восстанавливается автоматически.\n");
     WriteUtf8Line(f, L"; Формат строки: #N WxH  или  #N WxH@Hz (частота опционально). Строки без маркера #N не используются.\n");
     WriteUtf8Line(f, L"; Несколько строк с одним маркером — циклическое переключение при повторных нажатиях клавиши.\n");
@@ -1683,6 +1781,25 @@ void EnsureResFile(void) {
     // Заголовок «#1 стоит на текущем разрешении» больше не актуален —
     // #1 и #2 фиксированы наверху, а найденные разрешения идут без маркеров.
     fclose(f);
+}
+
+// ЛКМ+E — открыть pingres.txt в программе по умолчанию для *.txt
+// (это может быть не Блокнот — любая ассоциация Windows).
+// Если файла нет или он пуст — сначала создаётся шаблон (EnsureResFile).
+// Если ассоциация для .txt отсутствует — открываем в Блокноте (notepad.exe).
+void OpenResFileForEdit(void) {
+    EnsureResFile();
+    wchar_t path[MAX_PATH];
+    GetResFilePath(path, MAX_PATH);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+
+    HINSTANCE hRes = ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)hRes <= 32) {
+        // Запасной вариант: Блокнот с путём в кавычках (путь может содержать пробелы).
+        wchar_t params[MAX_PATH + 2];
+        swprintf(params, MAX_PATH + 2, L"\"%ls\"", path);
+        ShellExecuteW(NULL, L"open", L"notepad.exe", params, NULL, SW_SHOWNORMAL);
+    }
 }
 
 // Обработчик цифры 0..9: режимы из pingres.txt по маркеру #key
@@ -1909,7 +2026,8 @@ void UpdatePopupLayeredWindow(void) {
     const int MINW96 = 260;   // минимальная ширина окна
 
     // Нижние фиксированные строки попапа: одни и те же при замере ширины и отрисовке
-    const wchar_t* lineHelp = L"H - HELP v1.2";
+    const wchar_t* lineHelp = L"H - HELP v1.2.1";
+    const wchar_t* lineEdit = L"E - edit pingres.txt";
     const wchar_t* lineMain = L"Alt+Esc - main resolution";
 
     // Блок маркеров из pingres.txt: до 10 строк, по 1 маркеру на строку (белый шрифт).
@@ -1928,7 +2046,9 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 4) * LINE96 + mLines * LINE96, dpi, 96);
+    // Высота по содержанию: инфо-блок + mLines строк маркеров + 1 пустая строка
+    // после маркеров + 3 нижние строки подсказок.
+    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 1 + 3) * LINE96 + mLines * LINE96, dpi, 96);
     int blockTop = padY + infoTopLines * lineH;
 
     // --- Измеряем реальную ширину самой длинной строки ---
@@ -1938,10 +2058,13 @@ void UpdatePopupLayeredWindow(void) {
     SIZE szTraffic = {0};
     GetTextExtentPoint32W(hdcMeasure, L"Traffic (In/Out/Total): 000.0 / 000.0 / 000.0 MB", 50, &szTraffic);
     int textW = szTraffic.cx;
-    // две фиксированные строки внизу
+    // три фиксированные строки внизу
     SIZE szHelp;
     GetTextExtentPoint32W(hdcMeasure, lineHelp, (int)wcslen(lineHelp), &szHelp);
     if (szHelp.cx > textW) textW = szHelp.cx;
+    SIZE szEdit;
+    GetTextExtentPoint32W(hdcMeasure, lineEdit, (int)wcslen(lineEdit), &szEdit);
+    if (szEdit.cx > textW) textW = szEdit.cx;
     SIZE szMain;
     GetTextExtentPoint32W(hdcMeasure, lineMain, (int)wcslen(lineMain), &szMain);
     if (szMain.cx > textW) textW = szMain.cx;
@@ -1988,12 +2111,9 @@ void UpdatePopupLayeredWindow(void) {
     // --- Фон со скруглёнными углами ---
     FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(8, dpi, 96));
 
-    // --- Статистика ---
-    ULONGLONG currentIn = 0, currentOut = 0;
-    GetTotalNetworkBytes(&currentIn, &currentOut);
-
-    double mbIn  = (double)(currentIn  - g_initialInBytes)  / 1048576.0;
-    double mbOut = (double)(currentOut - g_initialOutBytes) / 1048576.0;
+    // --- Статистика (накопленные итоги, переживают разрыв/смену соединения) ---
+    double mbIn  = (double)g_totalInBytes  / 1048576.0;
+    double mbOut = (double)g_totalOutBytes / 1048576.0;
 
     double totalMb = mbIn + mbOut;
 
@@ -2081,11 +2201,13 @@ void UpdatePopupLayeredWindow(void) {
         }
     }
 
-    // --- Две строки внизу (белый шрифт): HELP над самой нижней строкой ---
+    // --- Три строки внизу (белый шрифт): HELP, E (редактирование), Alt+Esc ---
     SetTextColor(hdcMem, RGB(255, 255, 255));
-    rcText.top = h - padY - 2 * lineH;   // строка HELP
+    rcText.top = h - padY - 3 * lineH;   // строка HELP
     DrawTextW(hdcMem, lineHelp, -1, &rcText, DT_NOCLIP);
-    rcText.top = h - padY - lineH;      // самая нижняя: Alt+Esc
+    rcText.top = h - padY - 2 * lineH;   // строка E — редактирование pingres.txt
+    DrawTextW(hdcMem, lineEdit, -1, &rcText, DT_NOCLIP);
+    rcText.top = h - padY - lineH;       // самая нижняя: Alt+Esc
     DrawTextW(hdcMem, lineMain, -1, &rcText, DT_NOCLIP);
 
     // --- Корректируем альфа-канал для букв ---
@@ -2174,7 +2296,7 @@ void UpdateHelpLayeredWindow(void) {
     // Число строк вычисляется из самого массива: при правке текста забытый
     // счётчик приводил к wcslen(NULL) и падению программы при показе помощи.
     const wchar_t* const lines[] = {
-        L"pingres v1.2",
+        L"pingres v1.2.1",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
         L"",
@@ -2192,6 +2314,7 @@ void UpdateHelpLayeredWindow(void) {
         L" 2×ЛКМ — фиксация попапа | ЛКМ+Esc — выход",
         L" ЛКМ+[0..9] — режим   |   Alt+Esc — исходное",
         L" ЛКМ+[H] — это окно помощи",
+        L" ЛКМ+[E] — edit pingres.txt",
         L" ПКМ — открыть/закрыть список; 0–9 — запуск/раскрытие",
         L" ESC / Backspace — выход из группы; ESC на корне — закрыть",
         L" Клик по строке — запуск; клик по группе — раскрыть",
@@ -2336,9 +2459,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Создаём шрифт с учётом DPI текущего монитора
             RecreateFontsForDpi(hwnd);
             
-            GetTotalNetworkBytes(&g_initialInBytes, &g_initialOutBytes);
-            g_lastInBytes = g_initialInBytes;
-            g_lastOutBytes = g_initialOutBytes;
+            // Запомнить текущие счётчики интерфейсов как базу; итог — с нуля.
+            g_lastTrafficTick = GetTickCount();
+            SampleTraffic();
             
             // Применить size= и transparent= из pingres.txt сразу при старте
             // (WinMain уже вызывал ReadLauncherConfig, но окно могло быть
@@ -2419,17 +2542,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == ID_TIMER_POPUP) {
                 if (g_isDragging || g_popupPinned) UpdatePopupLayeredWindow();
             } else if (wp == ID_TIMER_SPEED_TRACK) {
-                ULONGLONG currentIn = 0, currentOut = 0;
-                GetTotalNetworkBytes(&currentIn, &currentOut);
-                
-                ULONGLONG diffIn = currentIn - g_lastInBytes;
-                ULONGLONG diffOut = currentOut - g_lastOutBytes;
-                
-                g_currentSpeedInKb = (double)diffIn / 1024.0;
-                g_currentSpeedOutKb = (double)diffOut / 1024.0;
-                
-                g_lastInBytes = currentIn;
-                g_lastOutBytes = currentOut;
+                SampleTraffic();
             }
             return 0;
             
@@ -2572,6 +2685,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // H (регистр не важен) — окно помощи
             if (wp == 'H') {
                 ToggleHelpWindow();
+                return 0;
+            }
+            // E (регистр не важен) — открыть pingres.txt для редактирования.
+            // Перед запуском редактора завершаем drag, чтобы попап не «залип»
+            // и захват мыши не мешал работе редактора.
+            if (wp == 'E') {
+                ResetDragState(hwnd);
+                OpenResFileForEdit();
                 return 0;
             }
             return 0;
