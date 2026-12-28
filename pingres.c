@@ -1664,43 +1664,26 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; prog=1=Калькулятор=C:\\Windows\\System32\\calc.exe\n");
     WriteUtf8Line(f, L"; prog=2=Проводник=C:\\Windows\\explorer.exe\n");
     WriteUtf8Line(f, L"\n");
-    BOOL marked = FALSE;
-    // #2 на 1920x1080@60 ставится автоматически, если родное разрешение — 3840x2160
-    // и такая строка есть в списке (иначе — не ставится).
-    BOOL nativeIs4k = (g_nativeMode.dmPelsWidth == 3840 && g_nativeMode.dmPelsHeight == 2160);
-    BOOL marked2 = FALSE;
+    // #1 и #2 — фиксированные маркеры, ставятся в САМОМ ВЕРХУ списка
+    // разрешений (выше всех найденных строк): #1 = 3840x2160@59,
+    // #2 = 1920x1080@60.
+    fprintf(f, "#1 3840x2160@59\n");
+    fprintf(f, "#2 1920x1080@60\n");
+    // #1 и #2 выводятся всегда (фиксированные маркеры наверху).
     for (int i = 0; i < n; i++) {
-        BOOL isNative =
-            uniq[i].dmPelsWidth == g_nativeMode.dmPelsWidth &&
-            uniq[i].dmPelsHeight == g_nativeMode.dmPelsHeight &&
-            uniq[i].dmDisplayFrequency == g_nativeMode.dmDisplayFrequency;
-        BOOL is1080p60 =
-            uniq[i].dmPelsWidth == 1920 &&
-            uniq[i].dmPelsHeight == 1080 &&
-            uniq[i].dmDisplayFrequency == 60;
-        if (!marked && isNative) {
-            fprintf(f, "#1 %ux%u@%lu\n",
-                    (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
-                    (unsigned long)uniq[i].dmDisplayFrequency);
-            marked = TRUE;
-        } else if (nativeIs4k && !marked2 && is1080p60) {
-            fprintf(f, "#2 %ux%u@%lu\n",
-                    (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
-                    (unsigned long)uniq[i].dmDisplayFrequency);
-            marked2 = TRUE;
-        } else {
-            fprintf(f, "%ux%u@%lu\n",
-                    (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
-                    (unsigned long)uniq[i].dmDisplayFrequency);
+        BOOL isTop1 = (uniq[i].dmPelsWidth == 3840 && uniq[i].dmPelsHeight == 2160 &&
+                        uniq[i].dmDisplayFrequency == 59);
+        BOOL isTop2 = (uniq[i].dmPelsWidth == 1920 && uniq[i].dmPelsHeight == 1080 &&
+                        uniq[i].dmDisplayFrequency == 60);
+        if (isTop1 || isTop2) {
+            continue;  // уже наверху как #1/#2, пропускаем
         }
+        fprintf(f, "%ux%u@%lu\n",
+                (unsigned)uniq[i].dmPelsWidth, (unsigned)uniq[i].dmPelsHeight,
+                (unsigned long)uniq[i].dmDisplayFrequency);
     }
-    if (!marked) {
-        wchar_t buf[160];
-        swprintf(buf, 160, L"; #1 %ux%u@%lu   <- добавьте этот маркер к нужной строке\n",
-                 (unsigned)g_nativeMode.dmPelsWidth, (unsigned)g_nativeMode.dmPelsHeight,
-                 (unsigned long)g_nativeMode.dmDisplayFrequency);
-        WriteUtf8Line(f, buf);
-    }
+    // Заголовок «#1 стоит на текущем разрешении» больше не актуален —
+    // #1 и #2 фиксированы наверху, а найденные разрешения идут без маркеров.
     fclose(f);
 }
 
