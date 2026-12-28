@@ -1206,27 +1206,26 @@ void UpdateListLayeredWindow(void) {
     top += lineH;
 
     // --- Строки элементов ---
+    // Наведение: текст красным (без инверсии фона).
     for (int r = 0; r < nRows; r++) {
         if (!ListGetRow(r, &lr)) continue;
         BOOL isHover = (r == g_listHover);
-        // hover-фон: инверсия — белый прямоугольник на всю ширину строки
-        if (isHover) {
-            DWORD* pixels = (DWORD*)pvBits;
-            int rowTop = top, rowH = lineH;
-            for (int yy = rowTop; yy < rowTop + rowH && yy < h; yy++)
-                for (int xx = 0; xx < w; xx++) {
-                    DWORD p = pixels[yy * w + xx];
-                    if (p != 0) pixels[yy * w + xx] = (p & 0xFF000000) | 0xFFFFFF;
-                }
-        }
-        int baseColor = isHover ? RGB(0,0,0) : (lr.valid ? RGB(255,255,255) : RGB(120,120,120));
-        int accentColor = isHover ? RGB(200,150,0) : RGB(255,220,0);
+        // Цвет текста: hover → красный; валидная → белая; невалидная → серая
+        DWORD textColor;
+        if (isHover)
+            textColor = RGB(255, 60, 60);   // красный
+        else if (lr.valid)
+            textColor = RGB(255, 255, 255); // белый
+        else
+            textColor = RGB(120, 120, 120); // серый
+        // Цвет акцента (цифры и ▸): hover → красный; иначе → жёлтый
+        DWORD accentColor = isHover ? RGB(255, 60, 60) : RGB(255, 220, 0);
 
         if (lr.kind == ROW_ROOT_GROUP) {
             // <цифра>  <Имя>  ▸
             wchar_t num[8]; swprintf(num, 8, L"%d", lr.slot);
             wchar_t arrow[4] = L"  ▸";
-            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            SetTextColor(hdcMem, accentColor);
             RECT rcNum = { padX, top, w - padX, top + lineH };
             DrawTextW(hdcMem, num, -1, &rcNum, DT_NOCLIP | DT_LEFT);
             SIZE szNum, szArrow;
@@ -1234,27 +1233,27 @@ void UpdateListLayeredWindow(void) {
             GetTextExtentPoint32W(hdcMem, arrow, 4, &szArrow);
             int xName = padX + szNum.cx + MulDiv(8, dpi, 96);
             RECT rcName = { xName, top, w - padX, top + lineH };
-            SetTextColor(hdcMem, baseColor);
+            SetTextColor(hdcMem, textColor);
             DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
             int xArrow = w - padX - szArrow.cx;
             RECT rcArrow = { xArrow, top, w - padX, top + lineH };
-            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            SetTextColor(hdcMem, accentColor);
             DrawTextW(hdcMem, arrow, -1, &rcArrow, DT_NOCLIP | DT_LEFT);
         } else if (lr.slot >= 0) {
             // <цифра>  <Имя>
             wchar_t num[8]; swprintf(num, 8, L"%d", lr.slot);
-            SetTextColor(hdcMem, isHover ? RGB(0,0,0) : accentColor);
+            SetTextColor(hdcMem, accentColor);
             RECT rcNum = { padX, top, w - padX, top + lineH };
             DrawTextW(hdcMem, num, -1, &rcNum, DT_NOCLIP | DT_LEFT);
             SIZE szNum; GetTextExtentPoint32W(hdcMem, num, (int)wcslen(num), &szNum);
             int xName = padX + szNum.cx + MulDiv(8, dpi, 96);
             RECT rcName = { xName, top, w - padX, top + lineH };
-            SetTextColor(hdcMem, baseColor);
+            SetTextColor(hdcMem, textColor);
             DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
         } else {
             // <Имя>
             RECT rcName = { padX, top, w - padX, top + lineH };
-            SetTextColor(hdcMem, baseColor);
+            SetTextColor(hdcMem, textColor);
             DrawTextW(hdcMem, lr.name, -1, &rcName, DT_NOCLIP | DT_LEFT);
         }
         top += lineH;
@@ -1546,8 +1545,22 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N).\n");
     WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Вложенность групп — нет (1 уровень).\n");
     WriteUtf8Line(f, L"; Невалидные пути / пустые группы — строка серая, неактивна. Нумерованных слотов: 0..9 на каждом уровне.\n");
+    WriteUtf8Line(f, L"; Примеры (замените на свои программы; невалидные пути автоматически серые):\n");
+    WriteUtf8Line(f, L";   group=0=Мои инструменты\n");
+    WriteUtf8Line(f, L";   prog=0=Блокнот=C:\\Windows\\System32\\notepad.exe\n");
+    WriteUtf8Line(f, L";   prog=1=Калькулятор=C:\\Windows\\System32\\calc.exe\n");
+    WriteUtf8Line(f, L";   prog=Проводник=C:\\Windows\\explorer.exe\n");
     WriteUtf8Line(f, L"\n");
     fprintf(f, "# speed=off\n");
+    fprintf(f, "size=2\n");
+    WriteUtf8Line(f, L"\n");
+    // Стартовый набор (коммент) — закомментируем, чтобы не мешали работе.
+    // Пользователь раскомментирует и впишет свои пути.
+    WriteUtf8Line(f, L"; --- Лаунчер (разкомментируйте и впишите свои программы): ---\n");
+    WriteUtf8Line(f, L"; group=0=Мои инструменты\n");
+    WriteUtf8Line(f, L"; prog=0=Блокнот=C:\\Windows\\System32\\notepad.exe\n");
+    WriteUtf8Line(f, L"; prog=1=Калькулятор=C:\\Windows\\System32\\calc.exe\n");
+    WriteUtf8Line(f, L"; prog=2=Проводник=C:\\Windows\\explorer.exe\n");
     WriteUtf8Line(f, L"\n");
     BOOL marked = FALSE;
     for (int i = 0; i < n; i++) {
