@@ -115,6 +115,10 @@ static BOOL g_listOpen  = FALSE;
 static POINT g_rmbDownPos = { 0, 0 };
 static BOOL  g_rmbDown   = FALSE;
 
+// Временный hint: путь выделенной (красной) строки при ПКМ, показывается в попапе
+static wchar_t g_rmbPathHint[MAX_PATH] = { 0 };
+static BOOL g_rmbPathHintActive = FALSE;
+
 HWND g_hwndList = NULL;
 
 HWND g_hwndMain = NULL;
@@ -1864,8 +1868,8 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
-    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 4) * LINE96 + mLines * LINE96, dpi, 96);
-    int blockTop = padY + infoTopLines * lineH;
+    int h     = MulDiv(PADY96 * 2 + (infoTopLines + 4 + (g_rmbPathHintActive ? 1 : 0)) * LINE96 + mLines * LINE96, dpi, 96);
+    int blockTop = padY + (infoTopLines + (g_rmbPathHintActive ? 1 : 0)) * lineH;
 
     // --- Измеряем реальную ширину самой длинной строки ---
     HDC hdcMeasure = GetDC(NULL);
@@ -1897,6 +1901,12 @@ void UpdatePopupLayeredWindow(void) {
         SIZE szDiag;
         GetTextExtentPoint32W(hdcMeasure, L"IP: 000.000.000.000", 20, &szDiag);
         if (szDiag.cx > textW) textW = szDiag.cx;
+    }
+    // Hint-строка (путь выделенной строки при ПКМ) — расширить окно под неё
+    if (g_rmbPathHintActive && g_rmbPathHint[0]) {
+        SIZE szPath;
+        GetTextExtentPoint32W(hdcMeasure, g_rmbPathHint, (int)wcslen(g_rmbPathHint), &szPath);
+        if (szPath.cx > textW) textW = szPath.cx;
     }
     ReleaseDC(NULL, hdcMeasure);
 
@@ -1977,6 +1987,28 @@ void UpdatePopupLayeredWindow(void) {
     SetTextColor(hdcMem, RGB(128, 128, 128));
     int top = padY;
     rcText.top = top; DrawTextW(hdcMem, lineDiag1, -1, &rcText, DT_NOCLIP); top += lineH;
+
+    // --- Hint: путь выделенной строки (ПКМ в списке) — серая строка под IP ---
+    if (g_rmbPathHintActive && g_rmbPathHint[0]) {
+        SetTextColor(hdcMem, RGB(128, 128, 128));
+        // Усечь путь до ширины окна, если длинный (без эллипсиса — просто обрезка)
+        SIZE szPath;
+        GetTextExtentPoint32W(hdcMem, g_rmbPathHint, (int)wcslen(g_rmbPathHint), &szPath);
+        if (szPath.cx > (w - padX * 2)) {
+            // бинарный поиск по длине, чтобы вписать в ширину
+            int lo = 0, hi = (int)wcslen(g_rmbPathHint);
+            while (lo < hi) {
+                int mid = (lo + hi + 1) / 2;
+                SIZE szT; GetTextExtentPoint32W(hdcMem, g_rmbPathHint, mid, &szT);
+                if (szT.cx <= (w - padX * 2)) lo = mid; else hi = mid - 1;
+            }
+            wchar_t clipped[MAX_PATH];
+            wcsncpy(clipped, g_rmbPathHint, lo); clipped[lo] = 0;
+            rcText.top = top; DrawTextW(hdcMem, clipped, -1, &rcText, DT_NOCLIP); top += lineH;
+        } else {
+            rcText.top = top; DrawTextW(hdcMem, g_rmbPathHint, -1, &rcText, DT_NOCLIP); top += lineH;
+        }
+    }
 
     // --- Основной текст: uptime, traffic, [speed] ---
     SetTextColor(hdcMem, RGB(255, 255, 0));
@@ -2451,11 +2483,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN: {
             g_rmbDown = TRUE;
             GetCursorPos(&g_rmbDownPos);
+            // ПКМ по выделенной строке в списке — показать путь в попапе (hint)
+            if (g_listOpen && g_listHover >= 0) {
+                struct ListRow r;
+                if (ListGetRow(g_listHover, &r) && r.path && r.path[0] &&
+                    r.kind != ROW_ROOT_GROUP) {
+                    wcscpy(g_rmbPathHint, r.path);
+                    g_rmbPathHintActive = TRUE;
+                    if (g_hwndPopup) {
+                        UpdatePopupLayeredWindow();
+                        ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
             return 0;
         }
         case WM_RBUTTONUP: {
             if (g_rmbDown) {
                 g_rmbDown = FALSE;
+                // Скрыть hint и попап (если не зафиксирован)
+                if (g_rmbPathHintActive && !g_popupPinned) {
+                    g_rmbPathHintActive = FALSE;
+                    if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
+                }
                 POINT pNow; GetCursorPos(&pNow);
                 int dx = pNow.x - g_rmbDownPos.x;
                 int dy = pNow.y - g_rmbDownPos.y;
