@@ -1656,13 +1656,18 @@ void EnsureResFile(void) {
     fprintf(f, "size=2\n");
     fprintf(f, "transparent=100\n");
     WriteUtf8Line(f, L"\n");
-    // Стартовый набор (коммент) — закомментируем, чтобы не мешали работе.
-    // Пользователь раскомментирует и впишет свои пути.
-    WriteUtf8Line(f, L"; --- Лаунчер (разкомментируйте и впишите свои программы): ---\n");
-    WriteUtf8Line(f, L"; group=0=Мои инструменты\n");
-    WriteUtf8Line(f, L"; prog=0=Блокнот=C:\\Windows\\System32\\notepad.exe\n");
-    WriteUtf8Line(f, L"; prog=1=Калькулятор=C:\\Windows\\System32\\calc.exe\n");
-    WriteUtf8Line(f, L"; prog=2=Проводник=C:\\Windows\\explorer.exe\n");
+    // Стартовые группы (без комментариев) — пользователь редактирует/удаляет их.
+    WriteUtf8Line(f, L"; --- Лаунчер (измените, удалите или впишите свои программы): ---\n");
+    fprintf(f, "group=0=Системные\n");
+    fprintf(f, "prog=0=Блокнот=C:\\Windows\\System32\\notepad.exe\n");
+    fprintf(f, "prog=1=Калькулятор=C:\\Windows\\System32\\calc.exe\n");
+    fprintf(f, "prog=2=Проводник=C:\\Windows\\explorer.exe\n");
+    WriteUtf8Line(f, L"\n");
+    WriteUtf8Line(f, L"; --- Лаунчер (удалите или впишите свои программы): ---\n");
+    fprintf(f, "group=1=Мои инструменты\n");
+    fprintf(f, "prog=0=имя1=путь1\n");
+    fprintf(f, "prog=1=имя2=путь2\n");
+    fprintf(f, "prog=2=имя3=путь3\n");
     WriteUtf8Line(f, L"\n");
     // #1 и #2 — фиксированные маркеры, ставятся в САМОМ ВЕРХУ списка
     // разрешений (выше всех найденных строк): #1 = 3840x2160@59,
