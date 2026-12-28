@@ -2332,6 +2332,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_lastInBytes = g_initialInBytes;
             g_lastOutBytes = g_initialOutBytes;
             
+            // Применить size= и transparent= из pingres.txt сразу при старте
+            // (WinMain уже вызывал ReadLauncherConfig, но окно могло быть
+            // создано до чтения конфига — здесь гарантируем корректность)
+            int oldSize = g_sizeLevel;
+            ReadLauncherConfig();
+            if (g_sizeLevel != oldSize) {
+                int newSize = g_sizes[g_sizeLevel];
+                SetWindowPos(hwnd, NULL, g_posX, g_posY, newSize, newSize,
+                             SWP_NOACTIVATE | SWP_NOZORDER);
+                ClampPositionToMonitor(&g_posX, &g_posY, newSize);
+            }
+            
             g_hwndPopup = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 POPUP_CLASS_NAME, NULL, WS_POPUP, 0, 0, 1, 1, hwnd, NULL, GetModuleHandle(NULL), NULL);
             g_hwndHelp = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -2651,6 +2663,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     // Зафиксировать исходное разрешение монитора и подготовить pingres.txt
     CaptureNativeMode();
     EnsureResFile();
+
+    // Применить size= и transparent= из pingres.txt сразу при старте
+    int oldSize = g_sizeLevel;
+    ReadLauncherConfig();
+    if (g_sizeLevel != oldSize) {
+        // Размер изменился — пересоздаём окно с новым размером
+        int newSize = g_sizes[g_sizeLevel];
+        SetWindowPos(g_hwndMain, NULL, g_posX, g_posY, newSize, newSize,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+        ClampPositionToMonitor(&g_posX, &g_posY, newSize);
+    }
     
     // Global Alt+Esc hotkey: restore the native resolution at any time
     RegisterHotKey(g_hwndMain, HOTKEY_ID_RES, MOD_ALT, VK_ESCAPE);
