@@ -129,7 +129,8 @@ DWORD g_startTick = 0;
 int g_posX = 50;
 int g_posY = 50;
 int g_sizeLevel = 1; // 0 = 30px, 1 = 50px, 2 = 70px
-BOOL g_isTransparent = TRUE; // TRUE = 50%, FALSE = 100%
+int g_transparentLevel = 100; // 100 = непрозрачно (по умолчанию), 10 = сильно прозрачно
+int  g_transparentLevel = 100; // прозрачность индикатора, %: 100=непрозрачно (по умолчанию), диапазон 10..100
 int g_showSpeed = 0; // по умолчанию строка скорости выключена; включается в pingres.txt: # speed=on
 BOOL g_popupPinned = FALSE;   // TRUE = попап зафиксирован (2×ЛКМ), остаётся видимым и следует за индикатором
 int g_popupPinnedX = 0, g_popupPinnedY = 0; // сохранённая позиция зафиксированного попапа (экранная система)
@@ -305,7 +306,9 @@ void LoadSettings(void) {
         
         dwSize = sizeof(dwValue);
         if (RegQueryValueExW(hKey, L"Transparent", NULL, &dwType, (BYTE*)&dwValue, &dwSize) == ERROR_SUCCESS) {
-            g_isTransparent = (BOOL)dwValue;
+            g_transparentLevel = (int)dwValue;
+            if (g_transparentLevel < 10) g_transparentLevel = 10;
+            if (g_transparentLevel > 100) g_transparentLevel = 100;
         }
         
         RegCloseKey(hKey);
@@ -328,7 +331,7 @@ void SaveSettings(void) {
         dwValue = (DWORD)g_sizeLevel;
         RegSetValueExW(hKey, L"SizeLevel", 0, REG_DWORD, (BYTE*)&dwValue, sizeof(dwValue));
         
-        dwValue = (DWORD)g_isTransparent;
+        dwValue = (DWORD)g_transparentLevel;
         RegSetValueExW(hKey, L"Transparent", 0, REG_DWORD, (BYTE*)&dwValue, sizeof(dwValue));
         
         RegCloseKey(hKey);
@@ -780,12 +783,13 @@ static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
     }
 
     if (wcscmp(key, L"transparent") == 0) {
-        // transparent=on/off (или 1/0): on/1 → 50% (g_isTransparent=TRUE),
-        // off/0 → 100% (FALSE). Неизвестное значение — без изменений.
+        // transparent=N (10..100): N = непрозрачность индикатора в %
+        // (100 = полностью непрозрачно — по умолчанию, 10 = максимально
+        //  прозрачно). Значение < 10 клампится к 10. Старые on/off
+        // переводятся: on=50, off=100 (для совместимости).
         int v = valStart;
         while (v < L && (line[v] == L' ' || line[v] == L'\t')) v++;
         if (v >= L) return;
-        // Читаем слово до пробела/конца строки (lowercase)
         wchar_t word[8] = { 0 };
         int wi = 0;
         while (v < L && line[v] != L' ' && line[v] != L'\t' && wi < 7) {
@@ -795,11 +799,21 @@ static void ParseOneLine(const wchar_t* line, int L, int* activeGroup) {
             v++;
         }
         word[wi] = 0;
-        if (wcscmp(word, L"on") == 0 || wcscmp(word, L"1") == 0)
-            g_isTransparent = TRUE;
-        else if (wcscmp(word, L"off") == 0 || wcscmp(word, L"0") == 0)
-            g_isTransparent = FALSE;
-        // иначе — без изменений
+        if (wcscmp(word, L"on") == 0)      g_transparentLevel = 50;
+        else if (wcscmp(word, L"off") == 0) g_transparentLevel = 100;
+        else {
+            // Числовое значение (проценты 10..100)
+            int num = 0, hasDigit = 0;
+            for (int i = 0; word[i]; i++) {
+                if (word[i] >= L'0' && word[i] <= L'9') { num = num * 10 + (word[i] - L'0'); hasDigit = 1; }
+            }
+            if (hasDigit) {
+                if (num < 10) num = 10;
+                if (num > 100) num = 100;
+                g_transparentLevel = num;
+            }
+            // неизвестное значение — без изменений
+        }
         return;
     }
 
@@ -1099,12 +1113,12 @@ void ToggleListWindow(HWND hwndMain) {
     }
     // открытие
     int oldSizeLevel = g_sizeLevel;
-    BOOL oldTransparent = g_isTransparent;
+    int oldTransparent = g_transparentLevel;
     ReadLauncherConfig();  // перечитывание + применение size= и transparent=
     if (g_sizeLevel != oldSizeLevel) {
         ClampPositionToMonitor(&g_posX, &g_posY, g_sizes[g_sizeLevel]);
     }
-    if (g_sizeLevel != oldSizeLevel || g_isTransparent != oldTransparent) {
+    if (g_sizeLevel != oldSizeLevel || g_transparentLevel != oldTransparent) {
         if (g_hwndMain) UpdateMainLayeredWindow();
     }
     // если открытая группа исчезла после перечитывания — корень
@@ -1625,7 +1639,8 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; --- Лаунчер: окно списка программ открывается одиночным кликом ПКМ по индикатору.\n");
     WriteUtf8Line(f, L"; size=1|2|3 — размер круглого индикатора (1 малый, 2 средний (по умолчанию), 3 большой).\n");
     WriteUtf8Line(f, L";   Отсутствие/вне 1..3 — средний. Применяется сразу при перечитывании файла.\n");
-    WriteUtf8Line(f, L"; transparent=on/off — прозрачность индикатора: on (по умолчанию) = 50%, off = 100%.\n");
+    WriteUtf8Line(f, L"; transparent=N — непрозрачность индикатора в % (10..100, по умолчанию 100 = непрозрачно; <10 → 10).\n");
+    WriteUtf8Line(f, L";   Совместимость: transparent=on/off (on=50, off=100).\n");
     WriteUtf8Line(f, L"; group=N=Имя — группа (слот N 0..9). Последующие prog= относятся к ней до следующей group=.\n");
     WriteUtf8Line(f, L"; prog=N=Имя=Путь — нумерованная запись (запуск кликом или клавишей N). Имя обязательно.\n");
     WriteUtf8Line(f, L"; prog=Имя=Путь — не нумерованная запись (только клик). Имя обязательно. Вложенность групп — нет (1 уровень).\n");
@@ -1640,7 +1655,7 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"\n");
     fprintf(f, "# speed=off\n");
     fprintf(f, "size=2\n");
-    fprintf(f, "transparent=on\n");
+    fprintf(f, "transparent=100\n");
     WriteUtf8Line(f, L"\n");
     // Стартовый набор (коммент) — закомментируем, чтобы не мешали работе.
     // Пользователь раскомментирует и впишет свои пути.
@@ -1837,7 +1852,7 @@ void UpdateMainLayeredWindow(void) {
     HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
     SelectObject(hdcMem, hbmpMem);
     
-    BYTE alphaValue = g_isTransparent ? 128 : 255;
+    BYTE alphaValue = (BYTE)(g_transparentLevel * 255 / 100);  // 100% → 255, 10% → 25
     BYTE rTarget = g_isNetworkUp ? 46 : 231;
     BYTE gTarget = g_isNetworkUp ? 204 : 76;
     BYTE bTarget = g_isNetworkUp ? 113 : 60;
