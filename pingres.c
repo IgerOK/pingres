@@ -131,8 +131,9 @@ int g_posY = 50;
 int g_sizeLevel = 1; // 0 = 30px, 1 = 50px, 2 = 70px
 int g_transparentLevel = 100; // прозрачность индикатора, %: 100=непрозрачно (по умолчанию), диапазон 10..100
 int g_showSpeed = 0; // по умолчанию строка скорости выключена; включается в pingres.txt: # speed=on
-BOOL g_popupPinned = FALSE;   // TRUE = попап зафиксирован (2×ЛКМ), остаётся видимым и следует за индикатором
-int g_popupPinnedX = 0, g_popupPinnedY = 0; // сохранённая позиция зафиксированного попапа (экранная система)
+BOOL g_popupPinned = FALSE;   // TRUE = компактное окно закреплено (2×ЛКМ), остаётся видимым и следует за индикатором
+int g_popupPinnedX = 0, g_popupPinnedY = 0; // сохранённая позиция закреплённого окна (экранная система)
+BOOL g_popupPinnedInit = FALSE; // TRUE = при следующей отрисовке взять естественную позицию рядом с индикатором
 
 // Переменные для перетаскивания окна мышью
 BOOL g_isDragging = FALSE;
@@ -1764,6 +1765,7 @@ void EnsureResFile(void) {
     WriteUtf8Line(f, L"; Alt+Esc (в любой момент) — вернуться к исходному разрешению, зафиксированному при старте программы.\n");
     WriteUtf8Line(f, L"; ЛКМ+H (регистр не важен) — окно помощи (программа, автор, лицензия); клик по окну — закрыть.\n");
     WriteUtf8Line(f, L"; ЛКМ+E (регистр не важен) — открыть этот файл для редактирования.\n");
+    WriteUtf8Line(f, L"; 2×ЛКМ по индикатору — компактное закреплённое окно IP/Up/Tr.\n");
     WriteUtf8Line(f, L"; При выходе из программы исходное разрешение восстанавливается автоматически.\n");
     WriteUtf8Line(f, L"; Формат строки: #N WxH  или  #N WxH@Hz (частота опционально). Строки без маркера #N не используются.\n");
     WriteUtf8Line(f, L"; Несколько строк с одним маркером — циклическое переключение при повторных нажатиях клавиши.\n");
@@ -2064,7 +2066,7 @@ void UpdatePopupLayeredWindow(void) {
     const int MINW96 = 260;   // минимальная ширина окна
 
     // Нижние фиксированные строки попапа: одни и те же при замере ширины и отрисовке
-    const wchar_t* lineHelp = L"H - HELP v1.2.1";
+    const wchar_t* lineHelp = L"H - HELP v1.2.2";
     const wchar_t* lineEdit = L"E - edit pingres.txt";
     const wchar_t* lineMain = L"Alt+Esc - main resolution";
 
@@ -2084,6 +2086,108 @@ void UpdatePopupLayeredWindow(void) {
     int padX  = MulDiv(PADX96, dpi, 96);
     int padY  = MulDiv(PADY96, dpi, 96);
     int lineH = MulDiv(LINE96, dpi, 96);
+
+    // --- Компактное закреплённое окно (2×ЛКМ): три строки IP / Up / Tr ---
+    // Показывается только в закреплённом режиме; обычный попап при drag — полный.
+    if (g_popupPinned) {
+        double mIn  = (double)g_totalInBytes  / 1048576.0;
+        double mOut = (double)g_totalOutBytes / 1048576.0;
+        double totalMb = mIn + mOut;
+        wchar_t lineIP[96], lineUp[64], lineTr[64];
+
+        if (g_localIP4 != 0) {
+            swprintf(lineIP, 96, L"IP: %u.%u.%u.%u",
+                     (g_localIP4 >> 24) & 0xFF, (g_localIP4 >> 16) & 0xFF,
+                     (g_localIP4 >> 8) & 0xFF, g_localIP4 & 0xFF);
+        } else {
+            swprintf(lineIP, 96, L"IP: 0.0.0.0");
+        }
+        DWORD elapsed = GetTickCount() - g_startTick;
+        swprintf(lineUp, 64, L"Up: %02u:%02u:%02u",
+                 elapsed / 3600000, (elapsed / 60000) % 60, (elapsed / 1000) % 60);
+        swprintf(lineTr, 64, L"Tr: %.1f MB", totalMb);
+
+        HDC hdcMeasure = GetDC(NULL);
+        SelectObject(hdcMeasure, g_hFontNormal);
+        int textW = 0;
+        SIZE sz;
+        GetTextExtentPoint32W(hdcMeasure, lineIP, (int)wcslen(lineIP), &sz);
+        if (sz.cx > textW) textW = sz.cx;
+        GetTextExtentPoint32W(hdcMeasure, lineUp, (int)wcslen(lineUp), &sz);
+        if (sz.cx > textW) textW = sz.cx;
+        GetTextExtentPoint32W(hdcMeasure, lineTr, (int)wcslen(lineTr), &sz);
+        if (sz.cx > textW) textW = sz.cx;
+        ReleaseDC(NULL, hdcMeasure);
+
+        int w = textW + padX * 2;
+        int h = padY * 2 + 3 * lineH;
+
+        HDC hdcScreen = GetDC(NULL);
+        HDC hdcMem = CreateCompatibleDC(hdcScreen);
+        int nSavedDC = SaveDC(hdcMem);
+        BITMAPINFO bmi;
+        ZeroMemory(&bmi, sizeof(BITMAPINFO));
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = w;
+        bmi.bmiHeader.biHeight      = h;
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* pvBits = NULL;
+        HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
+        SelectObject(hdcMem, hbmpMem);
+        FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(8, dpi, 96));
+
+        SetBkMode(hdcMem, TRANSPARENT);
+        SelectObject(hdcMem, g_hFontNormal);
+        RECT rcText;
+        rcText.left = padX;
+        int top = padY;
+        SetTextColor(hdcMem, RGB(128, 128, 128));
+        rcText.top = top; DrawTextW(hdcMem, lineIP, -1, &rcText, DT_NOCLIP); top += lineH;
+        SetTextColor(hdcMem, RGB(255, 255, 0));
+        rcText.top = top; DrawTextW(hdcMem, lineUp, -1, &rcText, DT_NOCLIP); top += lineH;
+        rcText.top = top; DrawTextW(hdcMem, lineTr, -1, &rcText, DT_NOCLIP);
+
+        DWORD* pixels = (DWORD*)pvBits;
+        for (int i = 0; i < w * h; i++) {
+            DWORD p = pixels[i];
+            if ((p >> 24) == 0 && (p & 0x00FFFFFF) != 0) pixels[i] |= (255u << 24);
+        }
+
+        int mainSize = g_sizes[g_sizeLevel];
+        int margin   = MulDiv(8, dpi, 96);
+        int popX = g_posX + mainSize + margin;
+        int popY = g_posY + (mainSize - h) / 2;
+        HMONITOR hMonitor = MonitorFromWindow(g_hwndMain, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(MONITORINFO) };
+        if (GetMonitorInfoW(hMonitor, &mi)) {
+            if (popX + w > mi.rcWork.right)  popX = g_posX - w - margin;
+            if (popY < mi.rcWork.top)        popY = mi.rcWork.top;
+            if (popY + h > mi.rcWork.bottom) popY = mi.rcWork.bottom - h;
+        }
+        if (g_popupPinnedInit) {
+            g_popupPinnedX = popX;
+            g_popupPinnedY = popY;
+            g_popupPinnedInit = FALSE;
+        } else {
+            popX = g_popupPinnedX;
+            popY = g_popupPinnedY;
+        }
+
+        POINT ptSrc = { 0, 0 }, ptDst = { popX, popY };
+        SIZE  sizeWindow = { w, h };
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(g_hwndPopup, hdcScreen, &ptDst, &sizeWindow,
+                            hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
+
+        RestoreDC(hdcMem, nSavedDC);
+        DeleteObject(hbmpMem);
+        DeleteDC(hdcMem);
+        ReleaseDC(NULL, hdcScreen);
+        return;
+    }
+
     // Высота по содержанию: инфо-блок + mLines строк маркеров + 1 пустая строка
     // после маркеров + 3 нижние строки подсказок.
     int h     = MulDiv(PADY96 * 2 + (infoTopLines + 1 + 3) * LINE96 + mLines * LINE96, dpi, 96);
@@ -2271,13 +2375,6 @@ void UpdatePopupLayeredWindow(void) {
         if (popY + h > mi.rcWork.bottom) popY = mi.rcWork.bottom - h;
     }
 
-    // При фиксации попап остаётся на сохранённой позиции (не пересчитывается
-    // относительно индикатора); при перетаскивании г.позиция сдвигается в WM_MOUSEMOVE
-    if (g_popupPinned) {
-        popX = g_popupPinnedX;
-        popY = g_popupPinnedY;
-    }
-
     POINT ptSrc = { 0, 0 }, ptDst = { popX, popY };
     SIZE  sizeWindow = { w, h };
     BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -2293,8 +2390,8 @@ void UpdatePopupLayeredWindow(void) {
 // Сброс состояния перетаскивания и скрытие информационного попапа.
 // Нужен, если событие отпускания ЛКМ потерялось (например, при смене
 // разрешения): иначе попап остаётся видимым до наведения мыши на индикатор.
-// При фиксации (g_popupPinned) таймер и попап НЕ сбрасываются — они
-// принадлежат фиксации, а не drag-состоянию.
+// При закреплённом компактном окне (g_popupPinned) таймер и окно НЕ сбрасываются —
+// они принадлежат фиксации, а не drag-состоянию.
 void ResetDragState(HWND hwnd) {
     g_isDragging = FALSE;
     ReleaseCapture();
@@ -2334,7 +2431,7 @@ void UpdateHelpLayeredWindow(void) {
     // Число строк вычисляется из самого массива: при правке текста забытый
     // счётчик приводил к wcslen(NULL) и падению программы при показе помощи.
     const wchar_t* const lines[] = {
-        L"pingres v1.2.1",
+        L"pingres v1.2.2",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
         L"",
@@ -2345,11 +2442,12 @@ void UpdateHelpLayeredWindow(void) {
         L" • режимы в pingres.txt (маркеры #N)",
         L" • локальный IP + строка скорости (опция # speed=on/off)",
         L" • лаунчер: окно списка программ (ПКМ), size=/prog=/group=",
+        L" • 2×ЛКМ — компактное окно: IP, Up, Tr",
         L" • авто-возврат исходного разрешения при выходе",
         L"",
         L"Управление:",
         L" ЛКМ — drag + попап   |   ПКМ — список программ",
-        L" 2×ЛКМ — фиксация попапа | ЛКМ+Esc — выход",
+        L" 2×ЛКМ — компактное окно | ЛКМ+Esc — выход",
         L" ЛКМ+[0..9] — режим   |   Alt+Esc — исходное",
         L" ЛКМ+[H] — это окно помощи",
         L" ЛКМ+[E] — edit pingres.txt",
@@ -2468,9 +2566,9 @@ void ToggleHelpWindow(void) {
     }
 }
 
-// Обработчик информационного попапа. Без фиксации — клики проходят
-// насквозь (HTTRANSPARENT). При фиксации попап принимает клики (HTCLIENT):
-// одиночный клик по нему снимает фиксацию и скрывает окно.
+// Обработчик информационного попапа / закреплённого компактного окна.
+// Без фиксации — клики проходят насквозь (HTTRANSPARENT). При фиксации окно
+// принимает клики (HTCLIENT): одиночный клик по нему снимает фиксацию и скрывает.
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_NCHITTEST:
@@ -2478,6 +2576,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN:
             if (g_popupPinned) {
                 g_popupPinned = FALSE;
+                g_popupPinnedInit = FALSE;
                 if (g_hwndMain) KillTimer(g_hwndMain, ID_TIMER_POPUP);
                 ShowWindow(g_hwndPopup, SW_HIDE);
                 return 0;
@@ -2529,6 +2628,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED: {
             if (g_popupPinned) {
                 g_popupPinned = FALSE;
+                g_popupPinnedInit = FALSE;
                 KillTimer(hwnd, ID_TIMER_POPUP);
                 if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
             }
@@ -2551,6 +2651,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DISPLAYCHANGE: {
             if (g_popupPinned) {
                 g_popupPinned = FALSE;
+                g_popupPinnedInit = FALSE;
                 KillTimer(hwnd, ID_TIMER_POPUP);
                 if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
             }
@@ -2649,8 +2750,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!hadMove) {
                     static DWORD lastLBtnUpTick = 0;
                     DWORD now = GetTickCount();
-                    if (now - lastLBtnUpTick > (DWORD)GetDoubleClickTime())
+                    if (now - lastLBtnUpTick > (DWORD)GetDoubleClickTime()) {
                         g_popupPinned = FALSE;
+                        g_popupPinnedInit = FALSE;
+                    }
                     lastLBtnUpTick = now;
                 }
                 ResetDragState(hwnd);
@@ -2666,20 +2769,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_LBUTTONDBLCLK: {
-            // Двойной клик переключает фиксацию попапа (не прозрачность).
-            // При включении запоминается текущая позиция попапа; окно остаётся
-            // видимым и обновляется таймером, следя за индикатором.
+            // Двойной клик переключает закреплённое компактное окно (IP/Up/Tr).
+            // При включении окно встаёт рядом с индикатором (естественная позиция)
+            // и далее следует за ним; обновляется таймером.
             g_popupPinned = !g_popupPinned;
             if (g_popupPinned) {
-                RECT rc;
-                if (g_hwndPopup && GetWindowRect(g_hwndPopup, &rc)) {
-                    g_popupPinnedX = rc.left;
-                    g_popupPinnedY = rc.top;
-                }
+                g_popupPinnedInit = TRUE;
                 UpdatePopupLayeredWindow();
                 ShowWindow(g_hwndPopup, SW_SHOWNOACTIVATE);
                 SetTimer(hwnd, ID_TIMER_POPUP, 100, NULL);
             } else {
+                g_popupPinnedInit = FALSE;
                 KillTimer(hwnd, ID_TIMER_POPUP);
                 if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
             }
