@@ -2109,18 +2109,26 @@ void UpdatePopupLayeredWindow(void) {
 
         HDC hdcMeasure = GetDC(NULL);
         SelectObject(hdcMeasure, g_hFontNormal);
-        int textW = 0;
+        int textW = 0, textH = 0;
         SIZE sz;
         GetTextExtentPoint32W(hdcMeasure, lineIP, (int)wcslen(lineIP), &sz);
         if (sz.cx > textW) textW = sz.cx;
+        if (sz.cy > textH) textH = sz.cy;
         GetTextExtentPoint32W(hdcMeasure, lineUp, (int)wcslen(lineUp), &sz);
         if (sz.cx > textW) textW = sz.cx;
+        if (sz.cy > textH) textH = sz.cy;
         GetTextExtentPoint32W(hdcMeasure, lineTr, (int)wcslen(lineTr), &sz);
         if (sz.cx > textW) textW = sz.cx;
+        if (sz.cy > textH) textH = sz.cy;
         ReleaseDC(NULL, hdcMeasure);
 
-        int w = textW + padX * 2;
-        int h = padY * 2 + 3 * lineH;
+        // Минимальные внутренние отступы и шаг строк = высоте шрифта
+        // (без дополнительных межстрочных интервалов) — только для компактного окна.
+        int cpadX = MulDiv(4, dpi, 96);
+        int cpadY = MulDiv(3, dpi, 96);
+        int clineH = (textH > 0) ? textH : lineH;   // защита от нулевой метрики
+        int w = textW + cpadX * 2;
+        int h = cpadY * 2 + 3 * clineH;
 
         HDC hdcScreen = GetDC(NULL);
         HDC hdcMem = CreateCompatibleDC(hdcScreen);
@@ -2136,17 +2144,17 @@ void UpdatePopupLayeredWindow(void) {
         void* pvBits = NULL;
         HBITMAP hbmpMem = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
         SelectObject(hdcMem, hbmpMem);
-        FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(8, dpi, 96));
+        FillRoundedBackground((DWORD*)pvBits, w, h, MulDiv(4, dpi, 96));
 
         SetBkMode(hdcMem, TRANSPARENT);
         SelectObject(hdcMem, g_hFontNormal);
         RECT rcText;
-        rcText.left = padX;
-        int top = padY;
+        rcText.left = cpadX;
+        int top = cpadY;
         SetTextColor(hdcMem, RGB(128, 128, 128));
-        rcText.top = top; DrawTextW(hdcMem, lineIP, -1, &rcText, DT_NOCLIP); top += lineH;
+        rcText.top = top; DrawTextW(hdcMem, lineIP, -1, &rcText, DT_NOCLIP); top += clineH;
         SetTextColor(hdcMem, RGB(255, 255, 0));
-        rcText.top = top; DrawTextW(hdcMem, lineUp, -1, &rcText, DT_NOCLIP); top += lineH;
+        rcText.top = top; DrawTextW(hdcMem, lineUp, -1, &rcText, DT_NOCLIP); top += clineH;
         rcText.top = top; DrawTextW(hdcMem, lineTr, -1, &rcText, DT_NOCLIP);
 
         DWORD* pixels = (DWORD*)pvBits;
