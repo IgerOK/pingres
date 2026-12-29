@@ -28,6 +28,10 @@ Defines:   UNICODE _UNICODE
 #endif
 
 #define WIN32_LEAN_AND_MEAN
+// winsock2/ws2ipdef ДО windows.h: netioapi.h открывает MIB_IF_ROW2 и GetIfTable2
+// только при определённом _WS2IPDEF_H (без этого Pelles C их не видит).
+#include <winsock2.h>
+#include <ws2ipdef.h>
 #include <windows.h>
 #include <wininet.h>
 #include <commctrl.h>
@@ -150,16 +154,16 @@ ULONGLONG g_totalInBytes = 0;
 ULONGLONG g_totalOutBytes = 0;
 
 #define MAX_TRAFFIC_IFS 128
-#define TRAFFIC_IF_NAME_LEN 256
 typedef struct {
-    WCHAR name[TRAFFIC_IF_NAME_LEN];
-    DWORD inOctets;
-    DWORD outOctets;
+    ULONG64 luid;          // NET_LUID.Value — стабильный идентификатор интерфейса
+    ULONG64 inOctets;
+    ULONG64 outOctets;
     DWORD lastSeen;
     BOOL  used;
 } TrafficIfState;
 static TrafficIfState g_trafficIfs[MAX_TRAFFIC_IFS];
 static BOOL g_trafficInitialized = FALSE;
+static DWORD g_localIPIndex = 0;   // InterfaceIndex адаптера, чей IPv4 показан в попапе
 
 // Переменные для учета мгновенной скорости
 double g_currentSpeedInKb = 0.0;
@@ -208,101 +212,95 @@ void ListOpenGroupBySlot(int slot);
 int  ListNumVisibleRows(void);
 LRESULT CALLBACK ListWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
-// Учёт трафика через классический IP Helper API (совместимый со всеми версиями SDK).
-// Раз в секунду читаем счётчики всех не-loopback интерфейсов и накапливаем дельты
-// отдельно по каждому интерфейсу (ключ — имя интерфейса, оно стабильно при
-// пересоздании соединения).
+// Учёт трафика через GetIfTable2 (IP Helper API, Windows Vista/7+; 64-битные счётчики).
+// Раз в секунду читаем счётчики аппаратных не-loopback интерфейсов и накапливаем
+// дельты отдельно по каждому (ключ — NET_LUID интерфейса).
+//   • NDIS-фильтры (WFP Native MAC, антивирусный firewall, VirtualBox LWF, QoS,
+//     Hyper-V extension) имеют те же счётчики, что и базовый адаптер, поэтому
+//     исключаются по FilterInterface — иначе один адаптер считался бы 5–6 раз;
+//   • учитывается только интерфейс, чей IPv4 показан в попапе (g_localIPIndex,
+//     например Ethernet 192.168.9.97): цифры совпадают со «Свойствами» этого
+//     адаптера, а WSL/vEthernet/VPN не примешиваются. Если IP ещё не определён —
+//     учитываются аппаратные интерфейсы (HardwareInterface);
+//   • базы всех базовых интерфейсов всё равно отслеживаются молча, чтобы при смене
+//     IP/адаптера не начислить его старые счётчики целиком;
 //   • первый успешный снимок после старта программы — только база (трафик до
 //     запуска не входит в итог);
-//   • интерфейс, созданный уже во время сессии, — все его счётчики относятся к
-//     сессии и начисляются сразу;
-//   • сброс счётчика (стал меньше) — начисляются байты, прошедшие после сброса
-//     (текущее значение счётчика), а не ноль;
-//   • уменьшение при переходе через 4 ГБ — 32-битное переполнение, разность по
-//     модулю и есть прирост;
-//   • пропавший интерфейс не забывается: при возврате с прежними счётчиками
-//     считается обычная дельта, при сбросе — байты после сброса.
-// Итог в g_totalInBytes/g_totalOutBytes никогда не уменьшается и не переполняется
-// из-за разрыва/нового соединения.
+//   • интерфейс, появившийся позже, — все его счётчики относятся к сессии (если
+//     он выбран);
+//   • сброс счётчика (стал меньше) — начисляются байты после сброса (текущее
+//     значение); 64-битные счётчики не требуют эвристики переполнения 4 ГБ;
+//   • пропавший интерфейс помнится (lastSeen) и при возврате продолжает дельту.
 void SampleTraffic(void) {
     DWORD now = GetTickCount();
     ULONGLONG addedIn = 0, addedOut = 0;
     BOOL seen[MAX_TRAFFIC_IFS] = { 0 };
-    BOOL got = FALSE;
 
-    ULONG dwSize = 0;
-    if (GetIfTable(NULL, &dwSize, FALSE) != ERROR_INSUFFICIENT_BUFFER) return;
-    MIB_IFTABLE* pIfTable = (MIB_IFTABLE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwSize);
-    if (!pIfTable) return;
-    if (GetIfTable(pIfTable, &dwSize, FALSE) == NO_ERROR) {
-        got = TRUE;
-        for (ULONG r = 0; r < pIfTable->dwNumEntries; r++) {
-            MIB_IFROW* row = &pIfTable->table[r];
-            if (row->dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    PMIB_IF_TABLE2 pIfTable = NULL;
+    if (GetIfTable2(&pIfTable) != NO_ERROR || !pIfTable) return;
 
-            WCHAR ifname[TRAFFIC_IF_NAME_LEN];
-            wcsncpy(ifname, row->wszName, TRAFFIC_IF_NAME_LEN - 1);
-            ifname[TRAFFIC_IF_NAME_LEN - 1] = 0;
+    for (ULONG r = 0; r < pIfTable->NumEntries; r++) {
+        MIB_IF_ROW2* row = &pIfTable->Table[r];
+        if (row->Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (row->InterfaceAndOperStatusFlags.FilterInterface) continue;
 
-            int found = -1, freeSlot = -1, oldestSlot = -1;
-            int i;
-            for (i = 0; i < MAX_TRAFFIC_IFS; i++) {
-                if (g_trafficIfs[i].used) {
-                    if (wcscmp(g_trafficIfs[i].name, ifname) == 0) { found = i; break; }
-                    // кандидат на переиспользование — давно пропавший интерфейс
-                    if (!seen[i] && (oldestSlot < 0 ||
-                        g_trafficIfs[i].lastSeen < g_trafficIfs[oldestSlot].lastSeen))
-                        oldestSlot = i;
-                } else if (freeSlot < 0) {
-                    freeSlot = i;
-                }
+        // Выбор интерфейса для начисления: IP из попапа, иначе — аппаратный.
+        BOOL selected;
+        if (g_localIPIndex != 0)
+            selected = (row->InterfaceIndex == g_localIPIndex);
+        else
+            selected = row->InterfaceAndOperStatusFlags.HardwareInterface;
+
+        ULONG64 luid = row->InterfaceLuid.Value;
+        int found = -1, freeSlot = -1, oldestSlot = -1;
+        int i;
+        for (i = 0; i < MAX_TRAFFIC_IFS; i++) {
+            if (g_trafficIfs[i].used) {
+                if (g_trafficIfs[i].luid == luid) { found = i; break; }
+                // кандидат на переиспользование — давно пропавший интерфейс
+                if (!seen[i] && (oldestSlot < 0 ||
+                    g_trafficIfs[i].lastSeen < g_trafficIfs[oldestSlot].lastSeen))
+                    oldestSlot = i;
+            } else if (freeSlot < 0) {
+                freeSlot = i;
             }
-            if (found < 0) {
-                if (freeSlot >= 0) found = freeSlot;
-                else if (oldestSlot >= 0) found = oldestSlot;
-                else continue;                   // все 128 слотов заняты видимыми интерфейсами
-                g_trafficIfs[found].used = TRUE;
-                wcsncpy(g_trafficIfs[found].name, ifname, TRAFFIC_IF_NAME_LEN - 1);
-                g_trafficIfs[found].name[TRAFFIC_IF_NAME_LEN - 1] = 0;
-                g_trafficIfs[found].inOctets = row->dwInOctets;
-                g_trafficIfs[found].outOctets = row->dwOutOctets;
-                g_trafficIfs[found].lastSeen = now;
-                // После первого снимка новый интерфейс создан внутри сессии:
-                // все его счётчики — это трафик текущей сессии.
-                if (g_trafficInitialized) {
-                    addedIn  += row->dwInOctets;
-                    addedOut += row->dwOutOctets;
-                }
-            } else {
-                g_trafficIfs[found].lastSeen = now;
-                DWORD prevIn  = g_trafficIfs[found].inOctets;
-                DWORD prevOut = g_trafficIfs[found].outOctets;
-                DWORD dIn, dOut;
+        }
+        if (found < 0) {
+            if (freeSlot >= 0) found = freeSlot;
+            else if (oldestSlot >= 0) found = oldestSlot;
+            else continue;                   // все 128 слотов заняты видимыми интерфейсами
+            g_trafficIfs[found].used = TRUE;
+            g_trafficIfs[found].luid = luid;
+            g_trafficIfs[found].inOctets = row->InOctets;
+            g_trafficIfs[found].outOctets = row->OutOctets;
+            g_trafficIfs[found].lastSeen = now;
+            // После первого снимка новый интерфейс создан внутри сессии:
+            // все его счётчики — это трафик текущей сессии (если он выбран).
+            if (g_trafficInitialized && selected) {
+                addedIn  += row->InOctets;
+                addedOut += row->OutOctets;
+            }
+        } else {
+            g_trafficIfs[found].lastSeen = now;
+            ULONG64 prevIn  = g_trafficIfs[found].inOctets;
+            ULONG64 prevOut = g_trafficIfs[found].outOctets;
+            ULONG64 dIn, dOut;
 
-                if (row->dwInOctets >= prevIn) {
-                    dIn = row->dwInOctets - prevIn;
-                } else {
-                    DWORD wrapped = row->dwInOctets - prevIn;   // по модулю 2^32
-                    if (wrapped <= 0x80000000u) dIn = wrapped;  // 32-битное переполнение
-                    else dIn = row->dwInOctets;                 // сброс: байты после сброса
-                }
-                if (row->dwOutOctets >= prevOut) {
-                    dOut = row->dwOutOctets - prevOut;
-                } else {
-                    DWORD wrapped = row->dwOutOctets - prevOut;
-                    if (wrapped <= 0x80000000u) dOut = wrapped;
-                    else dOut = row->dwOutOctets;
-                }
+            if (row->InOctets >= prevIn) dIn = row->InOctets - prevIn;
+            else                         dIn = row->InOctets;   // сброс: байты после сброса
+            if (row->OutOctets >= prevOut) dOut = row->OutOctets - prevOut;
+            else                           dOut = row->OutOctets;
+
+            if (selected) {
                 addedIn  += dIn;
                 addedOut += dOut;
-                g_trafficIfs[found].inOctets = row->dwInOctets;
-                g_trafficIfs[found].outOctets = row->dwOutOctets;
             }
-            seen[found] = TRUE;
+            g_trafficIfs[found].inOctets = row->InOctets;
+            g_trafficIfs[found].outOctets = row->OutOctets;
         }
+        seen[found] = TRUE;
     }
-    HeapFree(GetProcessHeap(), 0, pIfTable);
-    if (!got) return;
+    FreeMibTable(pIfTable);
 
     DWORD elapsed = now - g_lastTrafficTick;
     if (elapsed == 0) elapsed = 1;
@@ -322,6 +320,7 @@ static unsigned int g_localIP4 = 0;  // локальный IPv4 основног
 
 static void GetLocalIPAddress(void) {
     g_localIP4 = 0;
+    g_localIPIndex = 0;
     ULONG sz = 0;
     if (GetIpAddrTable(NULL, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER || sz == 0) return;
     MIB_IPADDRTABLE* tab = (MIB_IPADDRTABLE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz);
@@ -337,6 +336,7 @@ static void GetLocalIPAddress(void) {
             if ((addr & 0xFF000000u) == 0x7F000000u) continue;
             if ((addr & 0xFFFFFF00u) == 0xA9FE0000u) continue;
             g_localIP4 = addr;
+            g_localIPIndex = (DWORD)tab->table[i].dwIndex;
             break;
         }
     }
@@ -2696,6 +2696,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_CHECK_DONE: {
             g_isNetworkUp = (BOOL)wp;
             g_isChecking = FALSE;
+            GetLocalIPAddress();   // обновить IP и выбранный для трафика адаптер
             UpdateMainLayeredWindow();
             SetTimer(hwnd, ID_TIMER_CHECK, g_isNetworkUp ? 5000 : 1000, NULL);
             return 0;
