@@ -2066,7 +2066,7 @@ void UpdatePopupLayeredWindow(void) {
     const int MINW96 = 260;   // минимальная ширина окна
 
     // Нижние фиксированные строки попапа: одни и те же при замере ширины и отрисовке
-    const wchar_t* lineHelp = L"H - HELP v1.2.2";
+    const wchar_t* lineHelp = L"H - HELP v1.2.3";
     const wchar_t* lineEdit = L"E - edit pingres.txt";
     const wchar_t* lineMain = L"Alt+Esc - main resolution";
 
@@ -2439,7 +2439,7 @@ void UpdateHelpLayeredWindow(void) {
     // Число строк вычисляется из самого массива: при правке текста забытый
     // счётчик приводил к wcslen(NULL) и падению программы при показе помощи.
     const wchar_t* const lines[] = {
-        L"pingres v1.2.2",
+        L"pingres v1.2.3",
         L"github.com/IgerOK/pingres",
         L"IgerOK • MIT",
         L"",
@@ -2452,6 +2452,7 @@ void UpdateHelpLayeredWindow(void) {
         L" • лаунчер: окно списка программ (ПКМ), size=/prog=/group=",
         L" • 2×ЛКМ — компактное окно: IP, Up, Tr",
         L" • авто-возврат исходного разрешения при выходе",
+        L" • при смене разрешения — индикатор в верхний левый угол",
         L"",
         L"Управление:",
         L" ЛКМ — drag + попап   |   ПКМ — список программ",
@@ -2655,7 +2656,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         
-        // Смена разрешения экрана — ограничить координаты в новой рабочей области
+        // Смена разрешения экрана — переместить индикатор в верхний левый угол
         case WM_DISPLAYCHANGE: {
             if (g_popupPinned) {
                 g_popupPinned = FALSE;
@@ -2663,7 +2664,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, ID_TIMER_POPUP);
                 if (g_hwndPopup) ShowWindow(g_hwndPopup, SW_HIDE);
             }
-            ClampPositionToMonitor(&g_posX, &g_posY, g_sizes[g_sizeLevel]);
+            // Индикатор уходит в верхний левый угол рабочей области того
+            // монитора, где он сейчас (центр до перемещения определяет монитор)
+            {
+                int curSize = g_sizes[g_sizeLevel];
+                POINT pt = { g_posX + curSize / 2, g_posY + curSize / 2 };
+                HMONITOR hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi;
+                mi.cbSize = sizeof(MONITORINFO);
+                if (GetMonitorInfoW(hMonitor, &mi)) {
+                    g_posX = mi.rcWork.left;
+                    g_posY = mi.rcWork.top;
+                }
+            }
             UpdateMainLayeredWindow();
             if (g_isDragging && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                 // Событие отпускания ЛКМ могло потеряться при смене разрешения:
